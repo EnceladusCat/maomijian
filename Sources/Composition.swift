@@ -385,6 +385,7 @@ struct Composition {
   var canvasFrames: CanvasFrames? = nil
   var scrubPainter: FramePainter? = nil
   var captionOnlyPreview = false
+  var usesReadbackPreview = false
   var asset: AVMutableComposition { graph.asset }
   var audio: AVMutableAudioMix { graph.audio }
   func item() -> AVPlayerItem {
@@ -708,8 +709,13 @@ func buildComposition(
     FramePainter(pictureProject, p.canvas.size(min(480, short)), preview: true, audioSignals: signals)
   }
   let captionOnly = !pictureProject.clips.contains { $0.kind != .audio && $0.kind != .caption }
+  // AVPlayer can report ready without scheduling a single video frame for very
+  // slow time mappings. The same composition remains readable by the image generator.
+  let readsFrames = playback != nil && p.clips.contains {
+    $0.kind == .video && $0.effectiveRate < 0.25 && graph.sources[$0.id] != nil
+  }
   return Composition(graph: graph, video: vc, canvasFrames: canvasFrames, scrubPainter: scrubPainter,
-                     captionOnlyPreview: captionOnly)
+                     captionOnlyPreview: captionOnly, usesReadbackPreview: readsFrames)
 }
 
 func audioSignals(in project: Project, cancelled: () -> Bool) -> [UUID: AudioSignalTrack] {

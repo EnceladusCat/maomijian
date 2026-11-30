@@ -305,9 +305,10 @@ struct TransitionDragSurface: NSViewRepresentable {
       case .card: bothEnds = true
       case .marker: bothEnds = false
       }
-      return TransitionTarget.at(
+      let hits = TransitionTarget.at(
         x: workspace.x - band.originX, first: band.first, per: band.per, clips: band.clips,
         joins: band.joins, bothEnds: bothEnds)
+      return drag.e.timelineLayout.groupTransitionEdges.placementTargets(hits)
     }
     override func mouseDragged(with event: NSEvent) {
       guard let drag else { return }

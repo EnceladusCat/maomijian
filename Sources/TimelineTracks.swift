@@ -96,9 +96,11 @@ struct TimelineLayout {
   let movableIDs: [String]
   let duration: Int
   let nextCaption: [UUID: UUID]
+  let groupTransitionEdges: GroupTransitionEdges
 
   init(_ project: Project) {
     let joins = project.joins
+    groupTransitionEdges = GroupTransitionEdges(project.clips)
     let tracks = project.timelineTracks(joins: joins)
     let media = project.mediaByID
     var laneByClip = [UUID: Int]()

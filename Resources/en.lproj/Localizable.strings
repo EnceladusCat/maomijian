@@ -403,7 +403,7 @@
 "时:分:秒" = "Hr:Min:Sec";
 "秒数" = "Seconds";
 "秒数（1 位小数）" = "Seconds (1 decimal)";
-"倍速范围为 0.25 至 4。" = "Playback speed must be between 0.25× and 4×.";
+"倍速范围为 0.1 至 4。" = "Playback speed must be between 0.1× and 4×.";
 "片段变速后会超出工程时长上限。" = "Changing speed would make the clip exceed the project duration limit.";
 "实线" = "Solid";
 "虚线" = "Dashed";
@@ -954,3 +954,11 @@
 "所选屏幕已断开，请重新选择。" = "The selected display was disconnected. Choose a display again.";
 "无法将录屏控制浮窗从画面中隐藏，请重试。" = "Could not exclude the recording controls from the video. Try again.";
 "录屏已提前结束，已保存现有内容。\n{0}" = "Recording ended early. The captured footage was saved.\n{0}";
+"正在准备 WebM 素材…" = "Preparing WebM media…";
+"当前应用缺少 WebM 解码组件。" = "The WebM decoder is missing from this build.";
+"无法导入 WebM「{0}」。" = "Could not import WebM “{0}”.";
+"无法读取 WebM「{0}」。" = "Could not read WebM “{0}”.";
+"WebM 文件在导入时发生了变化。请重新导入。" = "The WebM file changed during import. Import it again.";
+"仅去除外围" = "Remove Exterior Only";
+"去除与素材边缘相连的同色区域，保留闭合外框内的颜色。" = "Remove matching colors connected to the media edges and keep matching colors inside a closed outline.";
+"无法读取拖入的文件。" = "Could not read the dropped files.";

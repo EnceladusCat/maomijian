@@ -225,22 +225,30 @@ enum TransitionTarget: Hashable {
 
   static func cardTargets(for clips: [Clip]) -> [Self] {
     let eligible = clips.filter { $0.kind.supportsTransitions && $0.length >= 2 }
-    let groups = Dictionary(grouping: eligible.filter { $0.kind == .video && $0.groupID != nil }, by: \.groupID)
-    let outerEdges = groups.compactMapValues { members -> (head: UUID, tail: UUID)? in
-      guard members.count > 1, let first = members.min(by: { $0.start < $1.start }),
-        let last = members.max(by: { $0.end < $1.end })
-      else { return nil }
-      return (first.id, last.id)
-    }
-    return eligible.flatMap { clip -> [Self] in
-      if clip.kind.supportsArtworkTransitions && groups[clip.groupID] != nil { return [] }
-      guard let ends = outerEdges[clip.groupID] else { return Self.ends(of: clip) }
-      if ends.head == clip.id && ends.tail == clip.id { return Self.ends(of: clip) }
-      return ClipEnd.allCases.compactMap { side in
-        let id = side == .head ? ends.head : ends.tail
-        return id == clip.id ? .edge(EdgeTarget(clipID: id, end: side)) : nil
+    let groups = Dictionary(grouping: eligible.filter { $0.groupID != nil }, by: \.groupID)
+    let outerEdges = groups.mapValues { members in
+      ClipEnd.allCases.compactMap { side in
+        groupEdge(for: side, members: members)
       }
     }
+    return eligible.flatMap { clip -> [Self] in
+      guard let ends = outerEdges[clip.groupID] else { return Self.ends(of: clip) }
+      return ends.compactMap { edge in
+        guard edge.clipID == clip.id,
+          edge.end == .head || clip.length >= 4 || ends.first?.clipID != clip.id else { return nil }
+        return .edge(edge)
+      }
+    }
+  }
+
+  static func groupEdge(for side: ClipEnd, members: [Clip]) -> EdgeTarget? {
+    let candidate = members.min { a, b in
+      let aFrame = side == .head ? a.start : -a.end
+      let bFrame = side == .head ? b.start : -b.end
+      if aFrame != bFrame { return aFrame < bFrame }
+      return a.kind == .video && b.kind != .video
+    }
+    return candidate.map { EdgeTarget(clipID: $0.id, end: side) }
   }
 
   static func at(
@@ -292,7 +300,9 @@ struct ClipFilter: Codable, Equatable {
   var fadeOutFrames: Int?
   var keySensitivity: Double?
   var keyColor: UInt32?
+  var keyOutsideOnly: Bool?
   var sensitivity: Double { keySensitivity ?? BackgroundKey.defaultSensitivity }
+  var outsideOnly: Bool { keyOutsideOnly ?? true }
   var entryFrames: Int { fadeInFrames ?? 0 }
   var exitFrames: Int { fadeOutFrames ?? 0 }
   var valid: Bool {
@@ -454,6 +464,8 @@ struct VisualGeometry {
   }
 }
 struct Clip: Identifiable, Codable, Equatable {
+  static let playbackRateRange = 0.1...4.0
+
   var id = UUID()
   var groupID: UUID?
   var kind: Kind
@@ -550,8 +562,8 @@ struct Clip: Identifiable, Codable, Equatable {
     sourceSpan = abs(span - Double(length)) < 1e-9 ? nil : span
   }
   mutating func retime(_ newRate: Double) throws {
-    guard kind.isMedia, (0.25...4).contains(newRate) else {
-      throw EditError.message(L("倍速范围为 0.25 至 4。"))
+    guard kind.isMedia, Self.playbackRateRange.contains(newRate) else {
+      throw EditError.message(L("倍速范围为 0.1 至 4。"))
     }
     let span = sourceLength
     let count = max(1, Int((span / newRate).rounded()))
@@ -880,7 +892,8 @@ struct Project: Codable, Equatable {
         throw EditError.message(L("工程图表数据无效。"))
       }
       if c.kind.isMedia {
-        guard let a = c.asset.flatMap({ media[$0] }), (0.25...4).contains(c.rate), (-12...12).contains(c.pitch),
+        guard let a = c.asset.flatMap({ media[$0] }), Clip.playbackRateRange.contains(c.rate),
+          (-12...12).contains(c.pitch),
           (0..<1.0).contains(c.sourceFraction ?? 0), c.sourceLength > 0,
           a.isStill || c.sourceEnd <= Double(a.frames) + 1e-7,
           c.kind == .video ? a.video : a.audio
@@ -995,7 +1008,7 @@ struct Project: Codable, Equatable {
     return videos.compactMap { next in
       let explicit = next.from.flatMap { byID[$0] }
       let left =
-        explicit.flatMap { $0.start < next.start && $0.end > next.start ? $0 : nil }
+        explicit.flatMap { $0.start < next.start && $0.end >= next.start ? $0 : nil }
         ?? ending[next.start]?.last(where: { ($0.pictureInset == nil) == (next.pictureInset == nil) })
       guard let left, left.length >= 3, next.length >= 3 else { return nil }
       return Join(before: left, after: next)
@@ -1035,7 +1048,25 @@ struct Project: Codable, Equatable {
   var videoVisibility: [UUID: Range<Int>] {
     var spans = Dictionary(
       uniqueKeysWithValues: clips.filter { $0.kind == .video }.map { ($0.id, $0.start..<$0.end) })
-    extendVisibility(&spans, across: videoJoins)
+    let joins = videoJoins
+    extendVisibility(&spans, across: joins)
+    let groupSeams = joins.filter { $0.active && $0.after.fixedCutOffset != nil
+      && ($0.before.groupID != nil || $0.after.groupID != nil) }
+    if !groupSeams.isEmpty {
+      let members = GroupTransitionMembers(clips)
+      for join in groupSeams {
+        for clip in members.ending(with: join.before, at: join.frame) where clip.kind == .video {
+          if let visible = spans[clip.id] {
+            spans[clip.id] = visible.lowerBound..<max(visible.upperBound, join.range.upperBound)
+          }
+        }
+        for clip in members.starting(with: join.after, at: join.frame) where clip.kind == .video {
+          if let visible = spans[clip.id] {
+            spans[clip.id] = min(visible.lowerBound, join.range.lowerBound)..<visible.upperBound
+          }
+        }
+      }
+    }
     return spans
   }
 

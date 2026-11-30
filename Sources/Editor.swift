@@ -360,6 +360,7 @@ final class Editor: ObservableObject {
   let recentProjects = RecentProjects()
   let transport = Transport(), player = AVPlayer()
   let liveCanvas = LiveCanvasPreview()
+  let readbackPreview = ReadbackPreview()
   let scrubPreview = ScrubPreview()
   private var baseline = Project(), undoStack = [Project](), redoStack = [Project](),
     observer: Any?, itemObservation: NSKeyValueObservation?
@@ -373,6 +374,7 @@ final class Editor: ObservableObject {
   private var revision = 0, generation = UUID(), pending: DispatchWorkItem?, job: ExportJob?
   private let queue = DispatchQueue(label: "framecut.preview", qos: .userInitiated)
   private let fileReads = DispatchQueue(label: "framecut.import", qos: .userInitiated, attributes: .concurrent)
+  private let webMReads = DispatchQueue(label: "framecut.import.webm", qos: .userInitiated)
   private var openingProject: UUID?
   private var pendingRelinks = [UUID: UUID]()
   var clip: Clip? { p.clips.first { $0.id == selected } }
@@ -392,6 +394,7 @@ final class Editor: ObservableObject {
       if self.transport.frame != next {
         self.transport.frame = next
         if self.status == L("预览缓冲中…") { self.status = L("就绪") }
+        self.updateReadback(at: next)
       }
     }
     let ended = NotificationCenter.default.addObserver(
@@ -517,6 +520,10 @@ final class Editor: ObservableObject {
     let next = bound(frame, 0, timelineDuration)
     if transport.frame != next { transport.frame = next }
     let target = min(next, max(0, timelineDuration - 1))
+    if previewComposition?.usesReadbackPreview == true {
+      updateReadback(at: target)
+      return
+    }
     let now = CACurrentMediaTime()
     if let previous = currentScrubFrame, let tick = lastScrubTick, now > tick, now - tick < 0.15 {
       scrubVelocity = 0.55 * scrubVelocity + 0.45 * Double(target - previous) / max(0.008, now - tick)
@@ -608,11 +615,25 @@ final class Editor: ObservableObject {
       }
     }
   }
+  private func updateReadback(at frame: Int) {
+    guard let composition = previewComposition, composition.usesReadbackPreview else { return }
+    let target = min(frame, max(0, timelineDuration - 1))
+    readbackPreview.show(composition, at: target, playing: transport.playing) { [weak self] in
+      guard let self else { return }
+      if let failure = self.readbackPreview.failure {
+        self.status = L("预览未就绪")
+        if self.readbackPreview.frame == nil { self.error = failure }
+      } else if self.status == L("预览未就绪") {
+        self.status = L("就绪")
+      }
+    }
+  }
   private func position(retrying: Bool = true) {
     guard !busy, let item = player.currentItem else { return }
     let id = UUID()
     exactSeek = id
     let target = min(transport.frame, max(0, timelineDuration - 1))
+    updateReadback(at: target)
     player.seek(to: time(target), toleranceBefore: .zero, toleranceAfter: .zero) {
       [weak self, weak item] finished in
       DispatchQueue.main.async {
@@ -738,6 +759,7 @@ final class Editor: ObservableObject {
     install(next)
   }
   func rebuild(keepingCanvasFrame: Bool = false) {
+    readbackPreview.clear()
     scrubSources.removeAll(keepingCapacity: true)
     if !keepingCanvasFrame { liveCanvas.clear() }
     pause()
@@ -764,9 +786,18 @@ final class Editor: ObservableObject {
       guard previous.duration == snap.duration else { return nil }
       let before = previous.clips.filter { $0.kind.isMedia }
       let after = snap.clips.filter { $0.kind.isMedia }
-      return before.count == after.count && zip(before, after).allSatisfy { $0.sameSource(as: $1) }
-        && snap.hasSameTimelineMedia(as: previous)
-        ? previewGraph : nil
+      guard before.count == after.count,
+        zip(before, after).allSatisfy({ $0.sameSource(as: $1) }),
+        snap.hasSameTimelineMedia(as: previous)
+      else { return nil }
+      let changedVideoGroup = zip(before, after).contains { $0.kind == .video && $0.groupID != $1.groupID }
+      if changedVideoGroup,
+        after.contains(where: { $0.kind == .video && $0.from != nil && $0.blend > 0 && $0.fixedCutOffset != nil }),
+        snap.videoVisibility != previous.videoVisibility
+      {
+        return nil
+      }
+      return previewGraph
     }
     busy = true
     if reuse == nil { status = L("正在准备预览") }
@@ -1345,7 +1376,8 @@ final class Editor: ObservableObject {
     shelf.toolTab = tab
   }
 
-  func placeTransition(_ style: TransitionLook, on targets: [TransitionTarget]) {
+  func placeTransition(_ style: TransitionLook, on requested: [TransitionTarget]) {
+    let targets = timelineLayout.groupTransitionEdges.placementTargets(requested)
     guard let first = targets.first else { return }
     var next = p
     do {
@@ -1355,8 +1387,9 @@ final class Editor: ObservableObject {
       selectTransition(first)
     } catch { self.error = error.localizedDescription }
   }
-  func moveTransition(from origin: TransitionTarget, to destination: TransitionTarget) {
-    guard origin != destination else { return }
+  func moveTransition(from origin: TransitionTarget, to requested: TransitionTarget) {
+    guard let destination = timelineLayout.groupTransitionEdges.placementTargets([requested]).first,
+      origin != destination else { return }
     var next = p
     do {
       try next.moveTransition(from: origin, to: destination)
@@ -1541,58 +1574,94 @@ final class Editor: ObservableObject {
   }
   func importPanel() {
     let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.movie, .audio, .image]
+    panel.allowedContentTypes = WebMImport.contentTypes
     panel.allowsMultipleSelection = true
     if panel.runModal() == .OK { importURLs(panel.urls) }
   }
-  func importURLs(_ urls: [URL]) {
+
+  func importURLs(_ urls: [URL], at frame: Int? = nil) {
     let gen = generation
-    DispatchQueue.global(qos: .userInitiated).async {
-      let results = urls.map { u in Result { try inspect(u) } }
+    let usesWebM = urls.contains(where: WebMImport.matches)
+    let preparing = L("正在准备 WebM 素材…")
+    if usesWebM { status = preparing }
+    let queue = usesWebM ? webMReads : fileReads
+    queue.async {
+      let results = urls.map { u in Result { try WebMImport.inspectForEditing(u) } }
       DispatchQueue.main.async {
         guard gen == self.generation else { return }
-        var errors = [String]()
-        var added: UUID?
-        var start: Int?
-        self.change { p in
-          for r in results {
-            switch r {
-            case .success(var m):
-              if let index = p.assets.firstIndex(where: { $0.path == m.path }) {
-                if m.audio { p.assets[index].audio = true }
-                m = p.assets[index]
-              } else {
-                p.assets.append(m)
-              }
-              let kind: Kind = m.video ? .video : .audio
-              let end = p.clips.filter { $0.kind == kind }.map(\.end).max() ?? 0
-              let c = Clip(kind: kind, asset: m.id, start: end, length: m.frames)
-              if start == nil { start = end }
-              p.clips.append(c)
-              added = c.id
-            case .failure(let e): errors.append(e.localizedDescription)
-            }
-          }
-        }
-        if let id = added {
-          self.selected = id
-          self.seek(start ?? 0)
-        }
-        self.p.assets.forEach { self.loadThumb($0) }
-        if !errors.isEmpty { self.error = errors.joined(separator: "\n") }
+        if usesWebM && self.status == preparing { self.status = L("就绪") }
+        self.finishImport(results, at: frame)
       }
     }
   }
+
+  func finishImport(_ results: [Result<Media, Error>], at frame: Int?) {
+    var errors = [String]()
+    var inserted = [Clip]()
+    var cursor = frame
+    change { project in
+      var assetIndices = Dictionary(project.assets.enumerated().map { ($0.element.path, $0.offset) },
+        uniquingKeysWith: { first, _ in first })
+      var ends = [Kind: Int]()
+      if cursor == nil {
+        for clip in project.clips where clip.kind.isMedia {
+          ends[clip.kind] = max(ends[clip.kind] ?? 0, clip.end)
+        }
+      }
+      for result in results {
+        switch result {
+        case .success(let media):
+          let existing = assetIndices[media.path]
+          var asset = existing.map { project.assets[$0] } ?? media
+          asset.audio = asset.audio || media.audio
+          let kind: Kind = asset.video ? .video : .audio
+          let start = cursor ?? ends[kind] ?? 0
+          guard start >= 0 && start < maxFrames && asset.frames <= maxFrames - start else {
+            errors.append(L("素材超出工程时长上限。"))
+            continue
+          }
+          if let existing {
+            project.assets[existing] = asset
+          } else {
+            assetIndices[asset.path] = project.assets.count
+            project.assets.append(asset)
+          }
+          let clip = Clip(kind: kind, asset: asset.id, start: start, length: asset.frames)
+          project.clips.append(clip)
+          inserted.append(clip)
+          if cursor != nil { cursor = clip.end }
+          ends[kind] = max(ends[kind] ?? 0, clip.end)
+        case .failure(let error):
+          errors.append(error.localizedDescription)
+        }
+      }
+    }
+    if let first = inserted.first, let last = inserted.last, p.clips.last?.id == last.id {
+      if frame == nil {
+        selected = last.id
+      } else {
+        selectedIDs = inserted.map(\.id)
+        timelineAnchor = first.id
+        libraryFocus = false
+      }
+      seek(first.start)
+      let importedIDs = Set(inserted.compactMap(\.asset))
+      p.assets.filter { importedIDs.contains($0.id) }.forEach { loadThumb($0) }
+    }
+    if !errors.isEmpty { error = errors.joined(separator: "\n") }
+  }
+
   func relink(_ m: Media) {
     let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.movie, .audio, .image]
+    panel.allowedContentTypes = WebMImport.contentTypes
     guard panel.runModal() == .OK, let u = panel.url else { return }
     let request = UUID()
     let generation = generation
     pendingRelinks[m.id] = request
     status = L("正在读取替代素材…")
-    fileReads.async { [weak self] in
-      let result = Result { try inspect(u) }
+    let queue = WebMImport.matches(u) ? webMReads : fileReads
+    queue.async { [weak self] in
+      let result = Result { try WebMImport.inspectForEditing(u) }
       DispatchQueue.main.async {
         guard let self, self.generation == generation, self.pendingRelinks[m.id] == request else { return }
         self.pendingRelinks.removeValue(forKey: m.id)

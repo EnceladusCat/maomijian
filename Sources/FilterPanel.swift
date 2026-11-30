@@ -65,6 +65,11 @@ struct FilterStackRows: View {
           NumberRow(label: L("敏感度"), value: filter.sensitivity * 100, range: 0...100, unit: "%") { value in
             edit(index) { $0[index].keySensitivity = value / 100 }
           }.help(L("提高敏感度会去除更多相近颜色。"))
+          Toggle(L("仅去除外围"), isOn: Binding(get: { filter.outsideOnly }, set: { outsideOnly in
+            edit(index) { $0[index].keyOutsideOnly = outsideOnly ? nil : false }
+          }))
+          .font(.caption)
+          .help(L("去除与素材边缘相连的同色区域，保留闭合外框内的颜色。"))
         } else {
           NumberRow(label: L("强度"), value: filter.amount * 100, range: 0...100, unit: "%") { value in
             edit(index) { $0[index].amount = value / 100 }

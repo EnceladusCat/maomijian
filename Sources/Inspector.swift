@@ -137,7 +137,7 @@ struct Inspector: View {
     {
       let ids = Set(clips.map(\.id))
       NumberRow(
-        label: L("播放倍速"), value: first.rate, range: 0.25...4, unit: "×", precision: 2,
+        label: L("播放倍速"), value: first.rate, range: Clip.playbackRateRange, unit: "×", precision: 2,
         mixed: clips.contains { $0.rate != first.rate }
       ) { e.adjustMedia(ids, rate: $0) }
       if clips.allSatisfy({ e.p.asset($0.asset)?.audio == true }) {

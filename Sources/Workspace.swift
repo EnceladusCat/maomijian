@@ -1,6 +1,5 @@
 import AVFoundation
 import SwiftUI
-import UniformTypeIdentifiers
 
 func finishWorkspaceTextEditing() {
   guard let window = NSApp.keyWindow, window.attachedSheet == nil,
@@ -269,6 +268,7 @@ struct Preview: View {
           UI.deep
           ZStack {
             PlayerSurface(player: e.player, background: e.p.background).allowsHitTesting(false)
+            ReadbackPreviewOverlay(preview: e.readbackPreview)
             ScrubPreviewOverlay(preview: e.scrubPreview)
             LiveCanvasOverlay(preview: e.liveCanvas)
             if let composition = e.previewComposition {
@@ -598,7 +598,7 @@ private struct HeaderCommand: View {
 struct Workspace: View {
   @ObservedObject var e: Editor
   let recordScreen: () -> Void
-  @State private var over = false
+  let fileDrop: ExternalFileDrop
   @State private var showsExportFormats = false
   var body: some View {
     GeometryReader { geo in
@@ -658,12 +658,7 @@ struct Workspace: View {
         EditorStatus(state: e.previewStatus)
       }.background(UI.deep).foregroundStyle(Color.white).preferredColorScheme(.dark)
         .coordinateSpace(name: DropBandKey.coordinateSpace)
-        .overlay {
-          if over {
-            RoundedRectangle(cornerRadius: 7).strokeBorder(UI.accent, lineWidth: 3)
-              .allowsHitTesting(false)
-          }
-        }
+        .overlay { FileDropHighlight(drop: fileDrop) }
         .overlay {
           if showsExportFormats {
             ZStack(alignment: .topTrailing) {
@@ -679,35 +674,7 @@ struct Workspace: View {
           if unavailable { showsExportFormats = false }
         }
         .onPreferenceChange(DropBandKey.self) { e.dropBands = $0 }
-        .onDrop(of: [UTType.fileURL], isTargeted: $over) { providers in
-          let group = DispatchGroup()
-          let lock = NSLock()
-          var loaded = [Int: URL]()
-          for (idx, provider) in providers.enumerated() {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) {
-              item, _ in
-              let u =
-                (item as? URL)
-                ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-              if let u {
-                lock.lock()
-                loaded[idx] = u
-                lock.unlock()
-              }
-              group.leave()
-            }
-          }
-          group.notify(queue: .main) {
-            let urls = loaded.sorted { $0.key < $1.key }.map(\.value)
-            if urls.count == 1, urls[0].pathExtension == "framecut" {
-              e.open(urls[0])
-            } else {
-              e.importURLs(urls)
-            }
-          }
-          return true
-        }
+        .onPreferenceChange(TimelineFileDropKey.self) { fileDrop.timeline = $0 }
         .alert(
           AppLanguage.appName,
           isPresented: Binding(get: { e.error != nil }, set: { if !$0 { e.error = nil } })

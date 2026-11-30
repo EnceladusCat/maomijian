@@ -16,10 +16,15 @@ enum BackgroundKey {
 
   static let defaultSensitivity = 0.40
 
-  static func image(_ source: CGImage, sensitivity: Double, strength: Double, color: UInt32? = nil) -> CGImage {
+  static func image(
+    _ source: CGImage, sensitivity: Double, strength: Double, color: UInt32? = nil, outsideOnly: Bool = true
+  ) -> CGImage {
     guard strength > 0, let key = color.map(tone) ?? edgeColor(in: source) else { return source }
     let outer = Float(0.055 + 0.30 * sensitivity)
     let inner = outer * 0.68
+    if outsideOnly {
+      return exteriorKey(source, key: key, inner: inner, outer: outer, strength: Float(strength))
+    }
     let input = CIImage(cgImage: source)
     if let keyed = kernel?.apply(extent: input.extent, arguments: [
       input, CIVector(x: CGFloat(key.x), y: CGFloat(key.y), z: CGFloat(key.z)),
@@ -95,6 +100,117 @@ enum BackgroundKey {
   private static func distanceSquared(_ a: Tone, _ b: Tone) -> Float {
     let delta = a - b
     return simd_dot(delta * delta, weights)
+  }
+
+  private static func exteriorKey(
+    _ source: CGImage, key: Tone, inner: Float, outer: Float, strength: Float
+  ) -> CGImage {
+    let width = source.width, height = source.height
+    guard let target = bitmap(width, height),
+      let pixels = target.data?.assumingMemoryBound(to: UInt32.self)
+    else { return source }
+    target.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+    let visited = UnsafeMutablePointer<UInt8>.allocate(capacity: width * height)
+    visited.initialize(repeating: 0, count: width * height)
+    defer { visited.deallocate() }
+    var fill = ExteriorFill(pixels: pixels, visited: visited, width: width, height: height,
+      stride: target.bytesPerRow / 4, key: key, inner: inner, outer: outer, strength: strength)
+    fill.run()
+    return fill.changed ? (target.makeImage() ?? source) : source
+  }
+
+  // Store horizontal spans so a large uniform background only needs a small worklist.
+  private struct ExteriorFill {
+    private struct Span {
+      let row: Int, left: Int, right: Int
+    }
+
+    let pixels: UnsafeMutablePointer<UInt32>
+    let visited: UnsafeMutablePointer<UInt8>
+    let width: Int, height: Int, stride: Int
+    let key: Tone, inner: Float, outer: Float, strength: Float
+    private let innerSquared: Float, outerSquared: Float
+    private let opaqueKey: UInt32
+    private var pending: [Span] = []
+    private(set) var changed = false
+
+    init(
+      pixels: UnsafeMutablePointer<UInt32>, visited: UnsafeMutablePointer<UInt8>, width: Int, height: Int,
+      stride: Int, key: Tone, inner: Float, outer: Float, strength: Float
+    ) {
+      self.pixels = pixels
+      self.visited = visited
+      self.width = width
+      self.height = height
+      self.stride = stride
+      self.key = key
+      self.inner = inner
+      self.outer = outer
+      self.strength = strength
+      innerSquared = inner * inner
+      outerSquared = outer * outer
+      let color = (simd_clamp(key, .zero, Tone(repeating: 1)) * Float(255))
+        .rounded(.toNearestOrAwayFromZero)
+      let red = UInt32(color.x) << 16
+      let green = UInt32(color.y) << 8
+      opaqueKey = 0xFF000000 | red | green | UInt32(color.z)
+    }
+
+    mutating func run() {
+      scan(row: 0, left: 0, right: width - 1)
+      if height > 1 { scan(row: height - 1, left: 0, right: width - 1) }
+      if height > 2 {
+        for row in 1..<(height - 1) {
+          scan(row: row, left: 0, right: 0)
+          if width > 1 { scan(row: row, left: width - 1, right: width - 1) }
+        }
+      }
+      while let span = pending.popLast() {
+        if span.row > 0 { scan(row: span.row - 1, left: span.left, right: span.right) }
+        if span.row + 1 < height { scan(row: span.row + 1, left: span.left, right: span.right) }
+      }
+    }
+
+    private mutating func scan(row: Int, left: Int, right: Int) {
+      let mask = visited.advanced(by: row * width)
+      let line = pixels.advanced(by: row * stride)
+      var x = left
+      while x <= right {
+        guard take(x, mask: mask, line: line) else { x += 1; continue }
+        var start = x
+        while start > 0 && take(start - 1, mask: mask, line: line) { start -= 1 }
+        x += 1
+        while x < width && take(x, mask: mask, line: line) { x += 1 }
+        pending.append(Span(row: row, left: start, right: x - 1))
+      }
+    }
+
+    @inline(__always)
+    private mutating func take(_ x: Int, mask: UnsafeMutablePointer<UInt8>, line: UnsafeMutablePointer<UInt32>) -> Bool {
+      guard mask[x] == 0 else { return false }
+      mask[x] = 1
+      let pixel = line[x]
+      let alpha = pixel >> 24
+      if alpha == 0 { return true }
+      var fade: Float = 1
+      if pixel != opaqueKey {
+        let a = Float(alpha)
+        let color = Tone(Float((pixel >> 16) & 255), Float((pixel >> 8) & 255), Float(pixel & 255))
+        let distance = distanceSquared(color, key * a)
+        guard distance < outerSquared * a * a else { return false }
+        if distance > innerSquared * a * a {
+          let t = (sqrt(distance) / a - inner) / (outer - inner)
+          fade = 1 - t * t * (3 - 2 * t)
+        }
+      }
+      changed = true
+      let coverage = 1 - strength * fade
+      if coverage <= 0 { line[x] = 0; return true }
+      func scaled(_ byte: UInt32) -> UInt32 { UInt32((Float(byte) * coverage).rounded()) }
+      line[x] = scaled(alpha) << 24 | scaled((pixel >> 16) & 255) << 16
+        | scaled((pixel >> 8) & 255) << 8 | scaled(pixel & 255)
+      return true
+    }
   }
 
   private static func softwareKey(_ source: CGImage, key: Tone, inner: Float, outer: Float, strength: Float) -> CGImage {

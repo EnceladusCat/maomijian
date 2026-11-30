@@ -7,6 +7,7 @@
 MaoMiJian is a macOS video editor for screen recordings. Choose **毛咪剪 → 语言 → English** to switch the interface.
 
 - 在多轨时间线上剪切音视频和图片，可查看音频波形、拖框多选、批量切割、调倍速和音高。
+- 支持拖入 WebM 视频或纯音频。毛咪剪会在本机创建供工程使用的兼容副本。
 - 添加文字、箭头、形状、计时器、高亮和局部放大。文字和形状有 3D 样式，高亮可淡入淡出，局部放大可调整边框。
 - 将转场拖到素材首尾或接缝，拖动门形标记的边缘调整时长。预览可选择 1080p、720p、540p 或 360p。
 - 在同一个视频或图片上堆叠滤镜，单独调整强度和顺序。「去除背景」会从素材边缘自动采样颜色，可调敏感度去除绿幕、蓝幕等单色背景。
@@ -29,7 +30,7 @@ MaoMiJian is a macOS video editor for screen recordings. Choose **毛咪剪 → 
 
 ## 从源码构建
 
-安装 Xcode 或 Xcode Command Line Tools，使用 macOS 14 或更新的 SDK。在仓库根目录运行：
+安装 Xcode 或 Xcode Command Line Tools、Python 3 和 `pkg-config`，使用 macOS 14 或更新的 SDK。在仓库根目录运行：
 
 ```sh
 ./build.sh "$PWD/毛咪剪.app"
@@ -40,4 +41,4 @@ open "毛咪剪.app"
 
 ## 许可证
 
-本项目代码与自有资源以 [MIT 许可证](LICENSE) 发布。M4A 配音导出使用 [FFmpeg](https://ffmpeg.org/)（LGPL 2.1 或更高版本）。构建包附有对应源码、构建脚本和许可。随包附有第三方运行组件的许可与声明。首次使用配音时单独下载的权重遵循 [Audio8 Community License v1.0](https://huggingface.co/Edge0/audio8-TTS-0.1B-ONNX-INT8/blob/4b04c49d6fd8155257e4aa8972df203af97173ba/LICENSE)。
+本项目代码与自有资源以 [MIT 许可证](LICENSE) 发布。WebM 导入和 M4A 配音导出使用 [FFmpeg](https://ffmpeg.org/)（LGPL 2.1 或更高版本），其中 AV1 解码使用 [dav1d](https://www.videolan.org/projects/dav1d.html)（BSD-2-Clause）。构建包附有对应源码、构建脚本和许可。随包附有第三方运行组件的许可与声明。首次使用配音时单独下载的权重遵循 [Audio8 Community License v1.0](https://huggingface.co/Edge0/audio8-TTS-0.1B-ONNX-INT8/blob/4b04c49d6fd8155257e4aa8972df203af97173ba/LICENSE)。

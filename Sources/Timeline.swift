@@ -140,6 +140,8 @@ struct Timeline: View {
       let lanes = layout.lanes
       let order = layout.movableIDs
       let selected = Set(e.selectedIDs)
+      let toolbarHeight = 34.0
+      let panHeight = limit > 0.5 ? 18.0 : 0
       VStack(spacing: 0) {
         HStack(spacing: 9) {
           Text(L("时间线")).font(.headline)
@@ -171,7 +173,7 @@ struct Timeline: View {
             zoom = 1
             first = 0
           }
-        }.padding(.horizontal, 13).frame(height: 34)
+        }.padding(.horizontal, 13).frame(height: toolbarHeight)
         HStack(spacing: 0) {
           Text(L("分:秒:帧")).font(.caption2).foregroundStyle(UI.muted).frame(width: head)
           ZStack(alignment: .topLeading) {
@@ -244,9 +246,19 @@ struct Timeline: View {
             Text(L("平移")).font(.caption2).foregroundStyle(UI.muted).frame(width: head)
             Slider(value: Binding(get: { left }, set: { first = $0 }), in: 0...limit).controlSize(
               .mini)
-          }.padding(.trailing, 12).frame(height: 18)
+          }.padding(.trailing, 12).frame(height: panHeight)
         }
-      }.background(UI.panel).onReceive(e.transport.$frame) { f in
+      }.background(UI.panel)
+        .background {
+          GeometryReader { timeline in
+            let rect = timeline.frame(in: .named(DropBandKey.coordinateSpace))
+            let target = CGRect(x: rect.minX + head, y: rect.minY + toolbarHeight,
+              width: width, height: max(0, rect.height - toolbarHeight - panHeight))
+            Color.clear.preference(key: TimelineFileDropKey.self,
+              value: TimelineFileDropTarget(bounds: target, first: left, pointsPerFrame: per))
+          }
+        }
+        .onReceive(e.transport.$frame) { f in
         if e.transport.playing && (Double(f) < left || Double(f) > left + seen) {
           first = bound(Double(f) - seen * 0.1, 0, limit)
         }

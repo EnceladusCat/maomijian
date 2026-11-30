@@ -2,8 +2,10 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDraggingDestination,
+  NSMenuItemValidation, NSMenuDelegate {
   let e = Editor()
+  private let fileDrop = ExternalFileDrop()
   var window: NSWindow!, monitor: Any?
   var deferredURL: URL?
   private var recentMenu: NSMenu?
@@ -13,7 +15,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     self.e.status = L("录屏已保存至 \(url.lastPathComponent)")
   }, failed: { [weak self] error in self?.e.error = error })
   func applicationDidFinishLaunching(_ notification: Notification) {
-    let view = Workspace(e: e, recordScreen: recordScreen)
+    let view = Workspace(e: e, recordScreen: recordScreen, fileDrop: fileDrop)
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1190, height: 770),
       styleMask: [.titled, .resizable, .closable, .miniaturizable], backing: .buffered, defer: false
@@ -24,6 +26,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     window.appearance = NSAppearance(named: .darkAqua)
     window.contentView = NSHostingView(rootView: view)
     window.delegate = self
+    window.registerForDraggedTypes(ExternalFileDrop.types)
     window.isReleasedWhenClosed = false
     window.center()
     window.setFrameAutosaveName("FramecutWorkspace")
@@ -82,6 +85,43 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
       }
       return nil
     }
+  }
+  func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+  func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard let point = fileDropPoint(sender) else {
+      fileDrop.show(at: nil)
+      return []
+    }
+    fileDrop.show(at: point)
+    return .copy
+  }
+  func draggingExited(_ sender: NSDraggingInfo?) { fileDrop.show(at: nil) }
+  func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    fileDropPoint(sender) != nil
+  }
+  func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    fileDrop.show(at: nil)
+    guard let point = fileDropPoint(sender) else { return false }
+    let urls = ExternalFileDrop.fileURLs(from: sender.draggingPasteboard)
+    guard let first = urls.first else {
+      e.error = L("无法读取拖入的文件。")
+      return false
+    }
+    if urls.count == 1, first.pathExtension.lowercased() == "framecut" {
+      e.open(first)
+    } else {
+      e.importURLs(urls, at: fileDrop.timeline?.frame(at: point))
+    }
+    return true
+  }
+  private func fileDropPoint(_ sender: NSDraggingInfo) -> CGPoint? {
+    guard window.attachedSheet == nil, NSApp.modalWindow == nil,
+      sender.draggingSourceOperationMask.contains(.copy),
+      let content = window.contentView else { return nil }
+    let point = content.convert(sender.draggingLocation, from: nil)
+    guard content.bounds.contains(point) else { return nil }
+    return CGPoint(x: point.x - content.bounds.minX,
+      y: content.isFlipped ? point.y - content.bounds.minY : content.bounds.maxY - point.y)
   }
   func application(_ application: NSApplication, open urls: [URL]) {
     guard let u = urls.first else { return }
@@ -230,7 +270,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     choice.select()
     if wasReady { e.status = L("就绪") }
     window.title = AppLanguage.appName
-    window.contentView = NSHostingView(rootView: Workspace(e: e, recordScreen: recordScreen))
+    window.contentView = NSHostingView(rootView: Workspace(e: e, recordScreen: recordScreen, fileDrop: fileDrop))
     menus()
   }
   @objc func cachePanel() {

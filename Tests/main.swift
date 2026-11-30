@@ -100,6 +100,37 @@ do {
 print("Passed long preview failure handling and stale item isolation.")
 
 do {
+  let target = TimelineFileDropTarget(bounds: CGRect(x: 80, y: 410, width: 440, height: 200),
+    first: 120, pointsPerFrame: 2)
+  precondition(target.frame(at: CGPoint(x: 100, y: 500)) == 130)
+  precondition(target.x(for: 130) == 100)
+  precondition(target.frame(at: CGPoint(x: 79, y: 500)) == nil)
+  precondition(target.frame(at: CGPoint(x: 100, y: 395)) == nil)
+
+  let editor = Editor()
+  let video = Media(path: "/Drop fixture.mp4", frames: 60, video: true, audio: true)
+  let audio = Media(path: "/Drop fixture.m4a", frames: 45, video: false, audio: true)
+  editor.finishImport([.success(video)], at: nil)
+  let original = editor.p
+  let duplicate = Media(path: video.path, frames: video.frames, video: true, audio: true)
+  editor.finishImport([.success(duplicate), .success(audio)], at: 20)
+  precondition(editor.p.assets.map(\.id) == [video.id, audio.id])
+  precondition(editor.p.clips.map(\.start) == [0, 20, 80])
+  precondition(editor.p.clips.suffix(2).map(\.asset) == [video.id, audio.id])
+  precondition(editor.p.clips.last?.kind == .audio)
+  precondition(editor.p.videoLanes(editor.p.joins).count == 2)
+  precondition(editor.selectedIDs == editor.p.clips.suffix(2).map(\.id))
+  editor.undo()
+  precondition(editor.p == original)
+  editor.finishImport([.success(duplicate), .success(audio)], at: nil)
+  precondition(editor.p.clips.map(\.start) == [0, 60, 0])
+  let previous = editor.p
+  editor.finishImport([.success(video)], at: maxFrames - 1)
+  precondition(editor.p == previous && editor.error == L("素材超出工程时长上限。"))
+}
+print("Passed timeline file drop coordinates, placement, media reuse, undo, duration bounds and regular imports.")
+
+do {
   let cut = 50 * 60 * fps
   let tick = CMTime(value: 1, timescale: 600_000)
   precondition(playbackFrame(time(cut) - tick) == cut - 1)
@@ -671,6 +702,13 @@ rateProject.assets = [rateAsset]
 var timed = Clip(kind: .video, asset: rateAsset.id, start: 7, length: 147, offset: 5)
 try timed.retime(1.75)
 precondition(timed.length == 84 && timed.sourceIn == 5 && timed.sourceEnd == 152)
+try timed.retime(0.1)
+precondition(timed.length == 1470 && timed.rate == 0.1 && timed.start == 7)
+precondition(timed.sourceIn == 5 && timed.sourceEnd == 152)
+rateProject.clips = [timed]
+let slowCheck = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(rateProject))
+  .checked()
+precondition(slowCheck == rateProject)
 try timed.retime(0.25)
 precondition(timed.length == 588 && timed.start == 7)
 try timed.retime(1)
@@ -690,7 +728,7 @@ precondition(rateCheck == rateProject)
 rateProject.deleteInterval(20, 40)
 _ = try rateProject.checked()
 precondition(rateProject.clips.last!.sourceEnd == 152)
-for invalid in [0.0, 0.20, 4.1, .infinity] {
+for invalid in [0.0, 0.09, 4.1, .infinity] {
   do {
     try timed.retime(invalid)
     preconditionFailure("Invalid speed accepted")
@@ -872,6 +910,61 @@ precondition(BackgroundKey.sample(unkeyed, at: CGPoint(x: 0.695, y: 0.278)) == 0
 let restoredPick = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(placedKey))
 precondition(restoredPick.filters[0].keyColor == redSample)
 precondition(!ClipFilter(look: .backgroundKey, keyColor: 0x1000000).valid)
+
+do {
+  let frame = bitmap(Int(keySize.width), Int(keySize.height))!
+  frame.setFillColor(ink("#22BB55"))
+  frame.fill(CGRect(origin: .zero, size: keySize))
+  frame.setFillColor(ink("#202020"))
+  frame.fill(CGRect(x: 28, y: 18, width: 136, height: 72))
+  frame.setFillColor(ink("#22BB55"))
+  frame.fill(CGRect(x: 33, y: 23, width: 126, height: 62))
+  let closed = frame.makeImage()!
+  for color in [nil, UInt32(0x22BB55)] {
+    let image = BackgroundKey.image(closed, sensitivity: 0.4, strength: 1, color: color)
+    precondition(keyPixel(image, 10, 10)[3] == 0)
+    precondition(keyPixel(image, 96, 54) == [34, 187, 85, 255])
+    precondition(keyPixel(image, 30, 54) == [32, 32, 32, 255])
+  }
+  let faded = BackgroundKey.image(closed, sensitivity: 0.4, strength: 0.5)
+  precondition((126...129).contains(keyPixel(faded, 10, 10)[3]))
+  precondition(keyPixel(faded, 96, 54)[3] == 255)
+
+  frame.fill(CGRect(x: 28, y: 51, width: 5, height: 6))
+  let open = BackgroundKey.image(frame.makeImage()!, sensitivity: 0.4, strength: 1)
+  precondition(keyPixel(open, 96, 54)[3] == 0)
+
+  let corner = bitmap(3, 3)!
+  corner.setFillColor(ink("#202020"))
+  corner.fill(CGRect(x: 0, y: 0, width: 3, height: 3))
+  corner.setFillColor(ink("#22BB55"))
+  corner.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+  corner.fill(CGRect(x: 1, y: 1, width: 1, height: 1))
+  let diagonal = BackgroundKey.image(corner.makeImage()!, sensitivity: 0.4, strength: 1, color: 0x22BB55)
+  precondition(keyPixel(diagonal, 1, 1) == [34, 187, 85, 255])
+
+  var project = keyProject
+  var clip = keyClip
+  clip.filters = [ClipFilter(look: .backgroundKey)]
+  project.clips = [clip]
+  func render(_ preview: Bool, project: Project) -> CGImage {
+    let canvas = bitmap(Int(keySize.width), Int(keySize.height))!
+    FramePainter(project, keySize, preview: preview)
+      .paint(canvas, frame: 20, active: project.clips) { _ in Picture(image: closed, still: true) }
+    return canvas.makeImage()!
+  }
+  for preview in [true, false] {
+    let image = render(preview, project: project)
+    precondition(keyPixel(image, 10, 10) == [41, 76, 135, 255])
+    precondition(keyPixel(image, 96, 54) == [34, 187, 85, 255])
+  }
+  clip.filters = [ClipFilter(look: .backgroundKey, keyOutsideOnly: false)]
+  project.clips = [clip]
+  let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(!decoded.clips[0].filters[0].outsideOnly)
+  precondition(keyPixel(render(false, project: decoded), 96, 54) == [41, 76, 135, 255])
+}
+print("Passed exterior keying for closed outlines, gaps, diagonal separation, fades, preview/export parity and saved settings.")
 
 if let folder = ProcessInfo.processInfo.environment["MAOMI_KEY_QA"] {
   let directory = URL(fileURLWithPath: folder)
@@ -1353,6 +1446,92 @@ lowerAtStart.startEffect = ClipEdgeEffect(style: .dissolve, frames: 24)
 endProject.clips[0] = lowerAtStart
 let startPixels = transitionPixels(endProject, frame: 0, parts: endProject.clips)
 precondition(startPixels == transitionPixels(endProject, frame: 0, parts: [upperIndependent]))
+
+var stackedSeam = layeredSeam
+var upperVideoBefore = Clip(kind: .video, start: 12, length: 48)
+upperVideoBefore.groupID = outgoingGroup
+upperVideoBefore.visualScale = 0.3
+upperVideoBefore.x = 0.25
+upperVideoBefore.y = 0.25
+var upperVideoAfter = Clip(kind: .video, start: cutFrame, length: 42)
+upperVideoAfter.groupID = incomingGroup
+upperVideoAfter.visualScale = 0.3
+upperVideoAfter.x = 0.75
+upperVideoAfter.y = 0.75
+upperVideoAfter.visualBorder = VisualBorder(style: .solid, width: 45, color: "#FF3300")
+stackedSeam.clips += [upperVideoBefore, upperVideoAfter]
+let stackedTiming = stackedSeam.clips.map { $0.start..<$0.end }
+for look in TransitionLook.allCases {
+  try stackedSeam.updateTransition(internalCut, frames: 24, style: look)
+  let seam = stackedSeam.joins.first { $0.id == enteringVideo.id }!
+  let visibility = stackedSeam.videoVisibility
+  precondition(seam.before.id == outgoingVideo.id)
+  precondition(visibility[upperVideoBefore.id]?.upperBound == seam.range.upperBound)
+  precondition(visibility[upperVideoAfter.id]?.lowerBound == seam.range.lowerBound)
+  for (frame, parts) in [
+    (seam.range.lowerBound, [seam.before, upperBefore, upperVideoBefore]),
+    (seam.range.upperBound - 1, [seam.after, upperAfter, upperVideoAfter]),
+  ] {
+    let active = stackedSeam.clips.filter {
+      (visibility[$0.id] ?? ($0.start..<$0.end)).contains(frame)
+    }
+    precondition(transitionPixels(stackedSeam, frame: frame, parts: active)
+      == transitionPixels(stackedSeam, frame: frame, parts: parts), "Stacked seam endpoint for \(look)")
+  }
+}
+precondition(stackedSeam.clips.map { $0.start..<$0.end } == stackedTiming)
+try stackedSeam.updateTransition(internalCut, frames: 0)
+precondition(stackedSeam.videoVisibility[upperVideoBefore.id] == 12..<60)
+precondition(stackedSeam.videoVisibility[upperVideoAfter.id] == 60..<102)
+
+var stackedEdge = endProject
+stackedEdge.clips[0] = lowerAtEnd
+stackedEdge.clips.append(upperVideoBefore)
+let endFrame = cutFrame - 1
+precondition(transitionPixels(stackedEdge, frame: endFrame, parts: stackedEdge.clips)
+  == transitionPixels(stackedEdge, frame: endFrame, parts: [upperIndependent]))
+let followerTail = TransitionTarget.edge(EdgeTarget(clipID: upperVideoBefore.id, end: .tail))
+let anchorTail = TransitionTarget.edge(EdgeTarget(clipID: lowerAtEnd.id, end: .tail))
+precondition(TimelineLayout(stackedEdge).groupTransitionEdges.placementTargets([followerTail]) == [anchorTail])
+
+var groupedArt = Project()
+var secondArt = Clip.annotation(.ellipse, at: 0)
+secondArt.groupID = outgoingGroup
+secondArt.length = upperBefore.length
+secondArt.x = 0.7
+groupedArt.clips = [outgoingVideo, upperBefore, secondArt]
+let artworkEdges = TransitionTarget.cardTargets(for: [upperBefore, secondArt])
+precondition(artworkEdges.count == 2)
+for look in TransitionLook.allCases {
+  try groupedArt.placeTransition(look, on: artworkEdges, preferredFrames: 12)
+  precondition(transitionPixels(groupedArt, frame: 0, parts: groupedArt.clips)
+    == transitionPixels(groupedArt, frame: 0, parts: [outgoingVideo]))
+  precondition(transitionPixels(groupedArt, frame: endFrame, parts: groupedArt.clips)
+    == transitionPixels(groupedArt, frame: endFrame, parts: [outgoingVideo]))
+}
+var continuousBackground = outgoingVideo
+continuousBackground.length = 120
+var fourthArt = secondArt
+fourthArt.id = UUID()
+fourthArt.groupID = incomingGroup
+fourthArt.start = cutFrame
+fourthArt.color = "#6BE89D"
+groupedArt.clips = [continuousBackground, upperBefore, secondArt, upperAfter, fourthArt]
+let artSeamID = groupedArt.artworkJoins.first { $0.before.id == upperBefore.id }!.id
+try groupedArt.setTransition(artSeamID, frames: 24, style: .unfold)
+let groupArtSeam = groupedArt.artworkJoins.first { $0.id == artSeamID }!
+let artVisibility = groupedArt.artworkTransitionVisibility
+for (frame, parts) in [
+  (groupArtSeam.range.lowerBound, [continuousBackground, upperBefore, secondArt]),
+  (groupArtSeam.range.upperBound - 1, [continuousBackground, upperAfter, fourthArt]),
+] {
+  let active = groupedArt.clips.filter {
+    (artVisibility[$0.id] ?? ($0.start..<$0.end)).contains(frame)
+  }
+  precondition(transitionPixels(groupedArt, frame: frame, parts: active)
+    == transitionPixels(Project(), frame: frame, parts: parts))
+}
+print("Passed all grouped transition looks, stacked source visibility, outer-edge routing and separate artwork.")
 
 // Partially overlapping video chains may have non-monotonic end frames.
 var viewportProject = Project()
