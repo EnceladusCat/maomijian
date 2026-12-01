@@ -94,9 +94,29 @@ extension Project {
   }
 }
 
+enum AudioMotionSource: Hashable {
+  case mix
+  case track(String)
+}
+
+struct AudioMotion: Codable, Equatable {
+  var trackID: String?
+  var strength = 0.20
+
+  var source: AudioMotionSource { trackID.map(AudioMotionSource.track) ?? .mix }
+  var valid: Bool { (0...0.8).contains(strength) && trackID != "" }
+}
+
 struct AudioSignal {
   let clip: Clip
   let wave: AudioWaveform
+  private let fades: AudioFades
+
+  init(clip: Clip, wave: AudioWaveform) {
+    self.clip = clip
+    self.wave = wave
+    fades = AudioFades(clip)
+  }
 
   func level(from lower: Double, to upper: Double) -> Double {
     let origin = Double(clip.start)
@@ -105,7 +125,7 @@ struct AudioSignal {
     guard b > a else { return 0 }
     let start = clip.sourceIn + (a - origin) * clip.effectiveRate
     let end = clip.sourceIn + (b - origin) * clip.effectiveRate
-    return wave.peak(from: start, to: end) * clip.volume
+    return wave.peak(from: start, to: end) * clip.volume * fades.gain(at: (a + b) / 2)
   }
 }
 
@@ -127,13 +147,9 @@ struct AudioSignalTrack {
     let window = style.seconds * Double(fps)
     let start = end - window
     let stride = window / Double(style.points)
-    var low = 0, high = latestEnd.count
-    while low < high {
-      let mid = (low + high) / 2
-      if Double(latestEnd[mid]) <= start { low = mid + 1 } else { high = mid }
-    }
+    let first = firstOverlapping(start)
     var levels = [Double](repeating: 0, count: style.points)
-    for segment in pieces[low...] {
+    for segment in pieces[first...] {
       if Double(segment.clip.start) >= end { break }
       let a = max(0, Int(floor((Double(segment.clip.start) - start) / stride)))
       let b = min(levels.count, Int(ceil((Double(segment.clip.end) - start) / stride)))
@@ -145,6 +161,39 @@ struct AudioSignalTrack {
       }
     }
     return levels
+  }
+
+  func pulse(at frame: Int) -> Double {
+    let end = frame + 1
+    let start = end - Self.release.count
+    var power = [Double](repeating: 0, count: Self.release.count)
+    for segment in pieces[firstOverlapping(Double(start))...] {
+      if segment.clip.start >= end { break }
+      let first = max(start, segment.clip.start)
+      let last = min(end, segment.clip.end)
+      guard first < last else { continue }
+      for tick in first..<last {
+        let level = segment.level(from: Double(tick), to: Double(tick + 1))
+        power[tick - start] += level * level
+      }
+    }
+    // A short tail smooths each hit, including when jumping directly to a frame.
+    var peak = 0.0
+    for (energy, decay) in zip(power, Self.release) {
+      peak = max(peak, energy * decay * decay)
+    }
+    return min(1, sqrt(peak))
+  }
+
+  private static let release = [0.14, 0.30, 0.48, 0.66, 0.84, 1.0]
+
+  private func firstOverlapping(_ frame: Double) -> Int {
+    var low = 0, high = latestEnd.count
+    while low < high {
+      let mid = (low + high) / 2
+      if Double(latestEnd[mid]) <= frame { low = mid + 1 } else { high = mid }
+    }
+    return low
   }
 }
 

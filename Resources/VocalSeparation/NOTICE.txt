@@ -1,0 +1,4 @@
+Pretrained weights: Spleeter, Deezer Research (MIT, https://doi.org/10.21105/joss.02154).
+ONNX conversion: sherpa-onnx.
+Model files: https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/tree/93ba771
+Model hashes are verified by Scripts/bundle-vocal-separation.sh.

@@ -137,6 +137,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
   func applicationWillTerminate(_ notification: Notification) {
     e.automaticCaptions.cancel()
     e.captionVoiceover.reset()
+    e.cancelVocalSeparation()
     e.imageEnhancement.cancel()
     MediaScratch.shared.close()
   }

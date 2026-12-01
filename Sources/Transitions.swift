@@ -63,13 +63,13 @@ struct TransitionMarker: View {
             Button(L("移除转场")) { editor.editTransition(target, frames: 0) }
           }
         }
-      if let effect, let span, let initial = range {
+      if active, let span, let initial = range {
         ForEach(handles, id: \.self) { side in
           let realX = x(side == .head ? initial.lowerBound : initial.upperBound)
           let visibleX = x(side == .head ? span.lowerBound : span.upperBound)
           if realX >= 0, realX <= width {
             let hitWidth = min(18, max(8, half * 0.8))
-            durationHandle(side, frames: effect.frames, color: color, hitWidth: hitWidth)
+            durationHandle(side, frames: initial.count, color: color, hitWidth: hitWidth)
               .position(x: bound(visibleX, 4, width - 4), y: 15)
           }
         }

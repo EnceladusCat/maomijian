@@ -5,8 +5,8 @@ import Foundation
 /// while any preview or job can use those files, and the OS unlocks it on exit.
 final class MediaScratch {
   enum Format: String {
-    case video = "mp4", audio = "m4a", pitch = "caf", subtitles = "srt"
-    case wav, json, log, npy, onnx, weights, png
+    case video = "mp4", audio = "m4a", subtitles = "srt"
+    case wav, caf, json, log, npy, onnx, weights, png
   }
 
   final class File {

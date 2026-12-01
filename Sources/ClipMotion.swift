@@ -7,32 +7,38 @@ struct ClipPlacement {
 }
 
 extension Clip {
-  func placement(at frame: Int, canvas: CGSize, geometry: VisualGeometry? = nil) -> ClipPlacement {
+  func placement(
+    at frame: Int, canvas: CGSize, geometry: VisualGeometry? = nil, audioLevel: Double = 0
+  ) -> ClipPlacement {
     let position = CGPoint(x: x * canvas.width, y: y * canvas.height)
     let offset = motionOffset(at: frame, size: canvas)
-    guard motion.isZoom, length > 1 else {
+    guard motion == .audioPulse || (motion.isZoom && length > 1) else {
       return ClipPlacement(center: CGPoint(x: position.x + offset.x, y: position.y + offset.y),
                            scale: 1, anchorsToCanvas: false)
     }
     let target = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
     let minimum = geometry.flatMap { $0.minimumCoverScale(center: target, at: position, degrees: angle, canvas: canvas) }
     let pivot = minimum == nil ? position : target
-    let strength = motionZoom ?? 1.22
-    let age = Double(max(0, frame - start))
-    let progress: Double
-    if motionContinuous == true {
-      progress = (1 - cos(age * 2 * .pi / Double(motionFrames))) / 2
-    } else {
-      let t = min(1, age / Double(min(motionFrames, length - 1)))
-      progress = t * t * (3 - 2 * t)
-    }
     let scale: CGFloat
-    if motion == .pushIn {
-      scale = 1 + (strength - 1) * progress
+    if motion == .audioPulse {
+      scale = 1 + (audioMotion?.strength ?? AudioMotion().strength) * audioLevel
     } else {
-      let end = max(1 / strength, minimum ?? 0)
-      let start = end * strength
-      scale = start + (end - start) * progress
+      let strength = motionZoom ?? 1.22
+      let age = Double(max(0, frame - start))
+      let progress: Double
+      if motionContinuous == true {
+        progress = (1 - cos(age * 2 * .pi / Double(motionFrames))) / 2
+      } else {
+        let t = min(1, age / Double(min(motionFrames, length - 1)))
+        progress = t * t * (3 - 2 * t)
+      }
+      if motion == .pushIn {
+        scale = 1 + (strength - 1) * progress
+      } else {
+        let end = max(1 / strength, minimum ?? 0)
+        let start = end * strength
+        scale = start + (end - start) * progress
+      }
     }
     return ClipPlacement(
       center: CGPoint(x: pivot.x + (position.x - pivot.x) * scale + offset.x,
@@ -41,10 +47,10 @@ extension Clip {
   }
 
   func resizedFromCorner(
-    _ index: Int, by translation: CGSize, canvas: CGSize, aspect: Double, frame: Int
+    _ index: Int, by translation: CGSize, canvas: CGSize, aspect: Double, frame: Int, audioLevel: Double = 0
   ) -> Clip {
     let geometry = VisualGeometry(clip: self, canvas: canvas, aspect: aspect)
-    let scaleAtFrame = placement(at: frame, canvas: canvas, geometry: geometry).scale
+    let scaleAtFrame = placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel).scale
     let corners = VisualGeometry.corners(geometry.visible)
     let point = corners[index]
     let fixed = corners[3 - index]

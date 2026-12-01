@@ -321,6 +321,7 @@ struct Picture {
   let image: CGImage
   var transform = CGAffineTransform.identity
   var still = false
+  var opaque = false
 }
 private func ease(_ p: Double) -> Double {
   let t = bound(p, 0, 1)
@@ -364,11 +365,13 @@ final class FramePainter {
   private let artworkJoins: [UUID: [Project.Join]]
   private let groupedArtworkJoins: [UUID: ArtworkGroupSeam]
   private let groupMembers: GroupTransitionMembers
+  private let transitionEdges: GroupTransitionEdges
   private let sceneGroups: Set<UUID>
   private let artworkEdgeGroups: Set<UUID>
   private let clipOrder: [UUID: Int]
   private let trackDepth: [UUID: Int]?
   private let audioSignals: [UUID: AudioSignalTrack]
+  private let audioMotionSignals: [AudioMotionSource: AudioSignalTrack]
   private var animatedText = [UUID: (Clip, AnimatedTextLayout)]()
   private var artworks = [UUID: (text: String, waiting: Bool, image: CGImage)]()
   private var textLayouts = [UUID: (text: String, appearance: TextAppearance, color: String, layout: FixedText)]()
@@ -392,14 +395,19 @@ final class FramePainter {
     let members: Set<UUID>
   }
 
-  init(_ project: Project, _ size: CGSize, preview: Bool = false, audioSignals: [UUID: AudioSignalTrack] = [:]) {
+  init(
+    _ project: Project, _ size: CGSize, preview: Bool = false,
+    audioSignals: [UUID: AudioSignalTrack] = [:], audioMotionSignals: [AudioMotionSource: AudioSignalTrack] = [:]
+  ) {
     self.project = project
     self.size = size
     self.preview = preview
     self.audioSignals = audioSignals
+    self.audioMotionSignals = audioMotionSignals
     trackDepth = project.visualTrackDepth()
     let members = GroupTransitionMembers(project.clips)
     groupMembers = members
+    transitionEdges = GroupTransitionEdges(project.clips)
     let sceneGroups = Set(project.clips.lazy.filter { $0.kind == .video || $0.kind.isRegion }.compactMap(\.groupID))
     self.sceneGroups = sceneGroups
     var links: [UUID: [Project.Join]] = [:]
@@ -431,11 +439,22 @@ final class FramePainter {
       motionPreview = FramePainter(
         project,
         CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded()),
-        preview: true, audioSignals: audioSignals)
+        preview: true, audioSignals: audioSignals, audioMotionSignals: audioMotionSignals)
     } else {
       motionPreview = nil
     }
   }
+  func audioMotionLevel(for clip: Clip, at frame: Int) -> Double {
+    guard clip.motion == .audioPulse else { return 0 }
+    let source = (clip.audioMotion ?? AudioMotion()).source
+    let sample = bound(frame, clip.start, clip.end - 1)
+    return audioMotionSignals[source]?.pulse(at: sample) ?? 0
+  }
+
+  func transitionRange(of clip: Clip, at side: ClipEnd) -> Range<Int>? {
+    transitionEdges.range(of: clip, at: side)
+  }
+
   private func image(for c: Clip, at frame: Int, waitingForReveal: Bool = false) -> CGImage? {
     let text = c.displayedText(at: frame)
     lock.lock()
@@ -553,10 +572,10 @@ final class FramePainter {
     let span: Range<Int>
     let look: TransitionLook
 
-    init?(_ clip: Clip, at frame: Int) {
+    init?(_ clip: Clip, at frame: Int, edges: GroupTransitionEdges) {
       for side in ClipEnd.allCases {
         guard let look = clip.effect(at: side)?.style,
-          let span = clip.transitionRange(at: side), span.contains(frame) else { continue }
+          let span = edges.range(of: clip, at: side), span.contains(frame) else { continue }
         self.anchor = clip
         self.side = side
         self.span = span
@@ -613,7 +632,7 @@ final class FramePainter {
       ($0.startEffect != nil || $0.endEffect != nil)
         && ($0.kind == .video || $0.groupID.map(sceneGroups.contains) == true)
     }).reversed() {
-      guard let edge = ActiveEdge(clip, at: frame) else { continue }
+      guard let edge = ActiveEdge(clip, at: frame, edges: transitionEdges) else { continue }
       let other = active.filter { !edge.contains($0) }
       paintTransition(
         edge.look, at: frame, progress: edge.progress(at: frame),
@@ -653,6 +672,48 @@ final class FramePainter {
     // Keep erasing and additive blends on the transition's own transparent layer.
     if artworkOnly { g.beginTransparencyLayer(auxiliaryInfo: nil) }
     defer { if artworkOnly { g.endTransparencyLayer() } }
+    if look == .dissolve {
+      func fullFrame(_ parts: [Clip]) -> CGImage? {
+        guard parts.count == 1, let clip = parts.first, clip.unmodifiedFullFrame,
+          let picture = source(clip.id, size), picture.opaque, picture.transform.isIdentity,
+          CGFloat(picture.image.width) == size.width, CGFloat(picture.image.height) == size.height
+        else { return nil }
+        return picture.image
+      }
+      let mix = ease(progress)
+      g.saveGState()
+      defer { g.restoreGState() }
+      if !artworkOnly {
+        if let before = fullFrame(outgoing) { g.draw(before, in: rect) }
+        else { paint(outgoing, in: g) }
+        if let after = fullFrame(entering) {
+          g.setAlpha(mix)
+          g.draw(after, in: rect)
+          return
+        }
+      }
+      guard let scene = bitmap(Int(size.width), Int(size.height)) else {
+        if progress >= 0.5 { paint(entering, in: g) }
+        return
+      }
+      if artworkOnly, !outgoing.isEmpty {
+        paint(outgoing, in: scene)
+        if let before = scene.makeImage() {
+          g.setAlpha(1 - mix)
+          g.draw(before, in: rect)
+        }
+        scene.clear(rect)
+        g.setBlendMode(.plusLighter)
+      }
+      if !artworkOnly || !entering.isEmpty {
+        paint(entering, in: scene)
+        if let after = scene.makeImage() {
+          g.setAlpha(mix)
+          g.draw(after, in: rect)
+        }
+      }
+      return
+    }
     if look == .unfold {
       paint(outgoing, in: g)
       let opening = rect.insetBy(dx: rect.width * (1 - ease(progress)) / 2, dy: 0)
@@ -702,7 +763,7 @@ final class FramePainter {
     }
 
     switch look {
-    case .unfold:
+    case .unfold, .dissolve:
       break
     case .slide:
       let phase = SlidePhase(progress)
@@ -784,7 +845,7 @@ final class FramePainter {
       if let image = snapshot(progress <= 0.42 ? outgoing : entering) {
         TransitionEffects.shake(image, progress: progress, in: g, canvas: rect, preview: true)
       }
-    case .dissolve, .warp, .glitch, .comparison, .fire, .shake:
+    case .warp, .glitch, .comparison, .fire, .shake:
       guard let before = snapshot(outgoing), let after = snapshot(entering) else { return }
       TransitionEffects.draw(
         look, before: before, after: after,
@@ -810,7 +871,7 @@ final class FramePainter {
     let W = size.width
     let H = size.height
     let sample = bound(frame, c.start, c.end - 1)
-    let placement = c.placement(at: sample, canvas: size)
+    let placement = c.placement(at: sample, canvas: size, audioLevel: audioMotionLevel(for: c, at: sample))
     g.saveGState()
     g.translateBy(x: placement.center.x, y: placement.center.y)
     g.rotate(by: c.angle * .pi / 180)
@@ -911,7 +972,8 @@ final class FramePainter {
     let src = CGRect(x: 0, y: 0, width: im.width, height: im.height)
     let oriented = src.applying(p.transform)
     let layout = VisualGeometry(clip: c, canvas: size, aspect: oriented.width / oriented.height)
-    let placement = c.placement(at: frame, canvas: size, geometry: layout)
+    let placement = c.placement(at: frame, canvas: size, geometry: layout,
+                                audioLevel: audioMotionLevel(for: c, at: frame))
     g.translateBy(x: placement.center.x, y: placement.center.y)
     g.rotate(by: c.angle * .pi / 180)
     g.scaleBy(x: placement.scale, y: placement.scale)
@@ -970,7 +1032,7 @@ final class FramePainter {
       return
     }
     if c.groupID.map(sceneGroups.contains) != true,
-      let edge = ActiveEdge(c, at: frame)
+      let edge = ActiveEdge(c, at: frame, edges: transitionEdges)
     {
       paintArtworkEdge(edge, parts: [c], frame: frame, in: g, source: source)
       return
@@ -1024,7 +1086,7 @@ final class FramePainter {
     if !artworkEdgeGroups.isEmpty {
       for clip in ordered.reversed() where artworkSeams[clip.id] == nil {
         guard let group = clip.groupID, artworkEdgeGroups.contains(group), artworkEdges[group] == nil,
-          let edge = ActiveEdge(clip, at: frame) else { continue }
+          let edge = ActiveEdge(clip, at: frame, edges: transitionEdges) else { continue }
         artworkEdges[group] = edge
       }
       if !artworkEdges.isEmpty {

@@ -70,7 +70,7 @@ enum FrameExportSize: Int, CaseIterable {
 }
 
 final class ExportJob {
-  fileprivate static let audioSampleRate: CMTimeScale = 48_000
+  static let audioSampleRate: CMTimeScale = 48_000
   private let lock = NSLock()
   private var stopped = false
   private var stopReading: (() -> Void)?

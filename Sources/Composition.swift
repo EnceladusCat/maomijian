@@ -90,10 +90,11 @@ final class Slice: NSObject, AVVideoCompositionInstructionProtocol {
     if let clip = clips.first(where: { $0.kind == .video }),
       clips.allSatisfy({ $0.kind == .caption || $0.id == clip.id }),
       let source = sources[clip.id], source.opaque, source.transform.isIdentity,
-      clip.x == 0.5, clip.y == 0.5, clip.angle == 0, clip.opacity == 1, clip.displayScale == 1,
-      clip.sourceCrop == nil, clip.visualBorder == nil, clip.pictureInset == nil, clip.filters.isEmpty,
-      clip.motion == .none, clip.entranceFrames == 0,
-      clip.from == nil, clip.startEffect == nil, clip.endEffect == nil
+      clip.unmodifiedFullFrame,
+      let start = playbackFrame(range.start), let end = playbackFrame(range.end),
+      !ClipEnd.allCases.contains(where: { side in
+        painter.transitionRange(of: clip, at: side)?.overlaps(start..<end) == true
+      })
     {
       plainVideo = clip
     } else {
@@ -103,7 +104,7 @@ final class Slice: NSObject, AVVideoCompositionInstructionProtocol {
   }
 }
 // Resize high-resolution sources before Quartz composites the editing preview.
-private final class PreviewScaler {
+final class PreviewScaler {
   private let lock = NSLock()
   private var transfer: VTPixelTransferSession?
   private var pools: [Int64: CVPixelBufferPool] = [:]
@@ -147,6 +148,35 @@ private final class PreviewScaler {
     else { return source }
     return dest
   }
+}
+func videoPicture(_ buf: CVPixelBuffer, transform: CGAffineTransform, opaque: Bool) -> Picture? {
+  guard CVPixelBufferLockBaseAddress(buf, .readOnly) == kCVReturnSuccess else { return nil }
+  guard let ptr = CVPixelBufferGetBaseAddress(buf) else {
+    CVPixelBufferUnlockBaseAddress(buf, .readOnly)
+    return nil
+  }
+  let ref = Unmanaged.passRetained(buf).toOpaque()
+  guard
+    let provider = CGDataProvider(
+      dataInfo: ref, data: ptr,
+      size: CVPixelBufferGetBytesPerRow(buf) * CVPixelBufferGetHeight(buf),
+      releaseData: { info, _, _ in
+        let value = Unmanaged<CVPixelBuffer>.fromOpaque(info!).takeRetainedValue()
+        CVPixelBufferUnlockBaseAddress(value, .readOnly)
+      })
+  else {
+    Unmanaged<CVPixelBuffer>.fromOpaque(ref).release()
+    CVPixelBufferUnlockBaseAddress(buf, .readOnly)
+    return nil
+  }
+  guard
+    let im = CGImage(
+      width: CVPixelBufferGetWidth(buf), height: CVPixelBufferGetHeight(buf),
+      bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: CVPixelBufferGetBytesPerRow(buf),
+      space: rgb, bitmapInfo: CGBitmapInfo(rawValue: bgra), provider: provider, decode: nil,
+      shouldInterpolate: true, intent: .defaultIntent)
+  else { return nil }
+  return Picture(image: im, transform: transform, opaque: opaque)
 }
 final class Compositor: NSObject, AVVideoCompositing {
   private final class Requests {
@@ -260,7 +290,20 @@ final class Compositor: NSObject, AVVideoCompositing {
       let frame = playbackFrame(request.compositionTime) ?? 0
       let captures = s.playback?.capturesPausedFrames == true ? s.canvasFrames : nil
       var pictures = [UUID: Picture]()
+      struct PictureKey: Hashable {
+        let id: UUID
+        let width: CGFloat
+        let height: CGFloat
+      }
+      var requestedPictures = [PictureKey: Picture]()
       func picture(_ id: UUID, canvas: CGSize) -> Picture? {
+        let key = PictureKey(id: id, width: canvas.width, height: canvas.height)
+        if let existing = requestedPictures[key] { return existing }
+        let next = sourcePicture(id, canvas: canvas)
+        requestedPictures[key] = next
+        return next
+      }
+      func sourcePicture(_ id: UUID, canvas: CGSize) -> Picture? {
         if let url = s.stills[id],
           let im = StillImages.image(url, limit: s.preview ? StillImages.previewLimit : 4096)
         {
@@ -272,33 +315,7 @@ final class Compositor: NSObject, AVVideoCompositing {
         let buf =
           s.preview
           ? scaler.scaled(original, fitting: canvas, transform: m.transform) : original
-        CVPixelBufferLockBaseAddress(buf, .readOnly)
-        guard let ptr = CVPixelBufferGetBaseAddress(buf) else {
-          CVPixelBufferUnlockBaseAddress(buf, .readOnly)
-          return nil
-        }
-        let ref = Unmanaged.passRetained(buf).toOpaque()
-        guard
-          let provider = CGDataProvider(
-            dataInfo: ref, data: ptr,
-            size: CVPixelBufferGetBytesPerRow(buf) * CVPixelBufferGetHeight(buf),
-            releaseData: { info, _, _ in
-              let value = Unmanaged<CVPixelBuffer>.fromOpaque(info!).takeRetainedValue()
-              CVPixelBufferUnlockBaseAddress(value, .readOnly)
-            })
-        else {
-          Unmanaged<CVPixelBuffer>.fromOpaque(ref).release()
-          CVPixelBufferUnlockBaseAddress(buf, .readOnly)
-          return nil
-        }
-        guard
-          let im = CGImage(
-            width: CVPixelBufferGetWidth(buf), height: CVPixelBufferGetHeight(buf),
-            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: CVPixelBufferGetBytesPerRow(buf),
-            space: rgb, bitmapInfo: CGBitmapInfo(rawValue: bgra), provider: provider, decode: nil,
-            shouldInterpolate: true, intent: .defaultIntent)
-        else { return nil }
-        return Picture(image: im, transform: m.transform)
+        return videoPicture(buf, transform: m.transform, opaque: m.opaque)
       }
       var copied = false
       if let clip = s.plainVideo, let source = s.sources[clip.id],
@@ -370,12 +387,12 @@ final class Compositor: NSObject, AVVideoCompositing {
 struct MediaGraph {
   let asset: AVMutableComposition, audio: AVMutableAudioMix
   let sources: [UUID: SourceMap], clock: CMPersistentTrackID
-  let pitchFiles: [PitchedAudio]
+  let processedAudio: [ProcessedAudio]
   let stills: [UUID: URL]
 
   func retainAudio(on object: AnyObject) {
-    if !pitchFiles.isEmpty {
-      objc_setAssociatedObject(object, &audioLeaseKey, pitchFiles, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    if !processedAudio.isEmpty {
+      objc_setAssociatedObject(object, &audioLeaseKey, processedAudio, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
   }
 }
@@ -454,7 +471,7 @@ struct Composition {
     return canvasFrames.frame(frame)
   }
 }
-private func sourceTime(_ frame: Double) -> CMTime {
+func sourceTime(_ frame: Double) -> CMTime {
   CMTime(value: Int64((frame * 20000).rounded()), timescale: 600000)
 }
 func clockURL() throws -> URL {
@@ -524,7 +541,7 @@ func buildMediaGraph(
 ) throws -> MediaGraph {
   guard p.duration > 0 else { throw EditError.message(L("时间线上还没有片段。")) }
   let a = AVMutableComposition()
-  var pitchFiles = [PitchedAudio]()
+  var processedAudio = [ProcessedAudio]()
   let mix = AVMutableAudioMix()
   var clock = kCMPersistentTrackID_Invalid
   if includeVideo {
@@ -627,13 +644,13 @@ func buildMediaGraph(
         let duration = CMTimeMultiplyByFloat64(range.duration, multiplier: 1 / c.effectiveRate)
         let input: AVAssetTrack
         let inputRange: CMTimeRange
-        if c.pitch != 0 {
-          let file = try PitchedAudio.make(
-            source.asset, track: original, range: range, semitones: c.pitch, cancelled: cancelled)
-          pitchFiles.append(file)
-          let pitchedAsset = file.readable
-          guard let t = pitchedAsset.tracks(withMediaType: .audio).first else {
-            throw EditError.message(L("无法读取变调后的音轨。"))
+        if c.pitch != 0 || c.denoise > 0 {
+          let file = try ProcessedAudio.make(
+            source.asset, track: original, range: range, semitones: c.pitch,
+            denoise: c.denoise, cancelled: cancelled)
+          processedAudio.append(file)
+          guard let t = file.readable.tracks(withMediaType: .audio).first else {
+            throw EditError.message(L("无法读取处理后的音轨。"))
           }
           input = t
           inputRange = t.timeRange
@@ -650,14 +667,14 @@ func buildMediaGraph(
         }
         let par = volumes[lane.trackID] ?? AVMutableAudioMixInputParameters(track: lane)
         par.audioTimePitchAlgorithm = .spectral
-        par.setVolume(Float(c.volume), at: time(c.start))
+        AudioFades(c).apply(volume: Float(c.volume), to: par)
         volumes[lane.trackID] = par
       }
     }
   }
   mix.inputParameters = Array(volumes.values)
   return MediaGraph(
-    asset: a, audio: mix, sources: sources, clock: clock, pitchFiles: pitchFiles,
+    asset: a, audio: mix, sources: sources, clock: clock, processedAudio: processedAudio,
     stills: stills)
 }
 func buildComposition(
@@ -677,16 +694,27 @@ func buildComposition(
     // Keep the separately drawn captions out of that lookup as well.
     pictureProject.clips.removeAll { $0.kind == .caption }
   }
-  let painter = FramePainter(pictureProject, size, preview: preview, audioSignals: signals)
+  let painter = FramePainter(pictureProject, size, preview: preview,
+                             audioSignals: signals.visualizations, audioMotionSignals: signals.motion)
   let canvasFrames = playback == nil ? nil : CanvasFrames()
   var begins = [Int: [Int]]()
   var ends = [Int: [Int]]()
+  var effectBoundaries = Set<Int>()
   for (i, c) in p.clips.enumerated() where c.kind != .audio {
     let span = visibleVideo[c.id] ?? visibleArtwork[c.id] ?? (c.start..<c.end)
     begins[span.lowerBound, default: []].append(i)
     ends[span.upperBound, default: []].append(i)
+    if c.kind == .video {
+      for side in ClipEnd.allCases {
+        if let effect = painter.transitionRange(of: c, at: side) {
+          effectBoundaries.insert(effect.lowerBound)
+          effectBoundaries.insert(effect.upperBound)
+        }
+      }
+    }
   }
-  let boundaries = Set(begins.keys).union(ends.keys).union([0, p.duration]).sorted()
+  let boundaries = Set(begins.keys).union(ends.keys)
+    .union(effectBoundaries).union([0, p.duration]).sorted()
   var active = IndexSet()
   var inst = [Slice]()
   for (start, end) in zip(boundaries, boundaries.dropFirst()) {
@@ -706,7 +734,8 @@ func buildComposition(
   vc.frameDuration = time(1)
   vc.renderSize = size
   let scrubPainter = playback.map { _ in
-    FramePainter(pictureProject, p.canvas.size(min(480, short)), preview: true, audioSignals: signals)
+    FramePainter(pictureProject, p.canvas.size(min(480, short)), preview: true,
+                 audioSignals: signals.visualizations, audioMotionSignals: signals.motion)
   }
   let captionOnly = !pictureProject.clips.contains { $0.kind != .audio && $0.kind != .caption }
   // AVPlayer can report ready without scheduling a single video frame for very
@@ -718,21 +747,54 @@ func buildComposition(
                      captionOnlyPreview: captionOnly, usesReadbackPreview: readsFrames)
 }
 
-func audioSignals(in project: Project, cancelled: () -> Bool) -> [UUID: AudioSignalTrack] {
+struct CompositionAudioSignals {
+  var visualizations = [UUID: AudioSignalTrack]()
+  var motion = [AudioMotionSource: AudioSignalTrack]()
+}
+
+func audioSignals(in project: Project, cancelled: () -> Bool) -> CompositionAudioSignals {
   let links = Set(project.clips.compactMap { $0.audioVisualization?.source })
-  guard !links.isEmpty else { return [:] }
-  var waves = [UUID: AudioWaveform]()
-  var attempted = Set<UUID>()
-  var pieces = [UUID: [AudioSignal]]()
-  for clip in project.clips where clip.kind.isMedia && links.contains(clip.audioFamily) {
-    if cancelled() { break }
-    guard let asset = project.asset(clip.asset), !asset.isStill else { continue }
-    if attempted.insert(asset.id).inserted {
-      waves[asset.id] = AudioWaveform.cached(asset, cancelled: cancelled).wave
-    }
-    if let wave = waves[asset.id] {
-      pieces[clip.audioFamily, default: []].append(AudioSignal(clip: clip, wave: wave))
+  let motionSources = Set(project.clips.compactMap { clip in
+    clip.motion == .audioPulse ? (clip.audioMotion ?? AudioMotion()).source : nil
+  })
+  guard !links.isEmpty || !motionSources.isEmpty else { return CompositionAudioSignals() }
+  let trackIDs = Set(motionSources.compactMap { source -> String? in
+    if case .track(let id) = source { return id }
+    return nil
+  })
+  var sourceByClip = [UUID: AudioMotionSource]()
+  if !trackIDs.isEmpty {
+    for track in project.timelineTracks(joins: project.joins) where trackIDs.contains(track.id) && track.kind.isMedia {
+      for clip in track.clips { sourceByClip[clip.id] = .track(track.id) }
     }
   }
-  return pieces.mapValues(AudioSignalTrack.init)
+
+  let media = project.mediaByID
+  let wantsMix = motionSources.contains(.mix)
+  var waves = [UUID: AudioWaveform]()
+  var attempted = Set<UUID>()
+  var visuals = [UUID: [AudioSignal]]()
+  var motion = [AudioMotionSource: [AudioSignal]]()
+  for clip in project.clips where clip.kind.isMedia {
+    if cancelled() { break }
+    let family = clip.audioFamily
+    let visual = links.contains(family)
+    let trackSource = sourceByClip[clip.id]
+    let isAudible = clip.volume > 0 && (wantsMix || trackSource != nil)
+    guard visual || isAudible, let id = clip.asset, let asset = media[id], !asset.isStill,
+      visual || asset.audio else { continue }
+    if attempted.insert(id).inserted {
+      waves[id] = AudioWaveform.cached(asset, cancelled: cancelled).wave
+    }
+    guard let wave = waves[id] else { continue }
+    let signal = AudioSignal(clip: clip, wave: wave)
+    if visual { visuals[family, default: []].append(signal) }
+    if isAudible && asset.audio {
+      if wantsMix { motion[.mix, default: []].append(signal) }
+      if let trackSource { motion[trackSource, default: []].append(signal) }
+    }
+  }
+  return CompositionAudioSignals(
+    visualizations: visuals.mapValues(AudioSignalTrack.init),
+    motion: motion.mapValues(AudioSignalTrack.init))
 }

@@ -1,9 +1,9 @@
 import AVFoundation
 import AudioToolbox
 
-/// A PCM copy at a transposed sample rate. AVFoundation stretches that copy to
-/// the authored timeline duration with its pitch-preserving spectral algorithm.
-final class PitchedAudio {
+/// A temporary PCM clip with optional noise reduction and a transposed sample
+/// rate. AVFoundation fits it to the authored duration in the shared audio mix.
+final class ProcessedAudio {
   private let storage: MediaScratch.File
   let readable: AVURLAsset
   private init(storage: MediaScratch.File) {
@@ -12,7 +12,7 @@ final class PitchedAudio {
   }
   static let cacheLimit: Int64 = 160 * 1024 * 1024
   private static let cacheLock = NSLock()
-  private static var cache = [String: (audio: PitchedAudio, size: Int64, use: UInt64)]()
+  private static var cache = [String: (audio: ProcessedAudio, size: Int64, use: UInt64)]()
   private static var cacheBytes: Int64 = 0
   private static var usage: UInt64 = 0
 
@@ -23,7 +23,7 @@ final class PitchedAudio {
     }
   }
 
-  private static func hit(_ key: String) -> PitchedAudio? {
+  private static func hit(_ key: String) -> ProcessedAudio? {
     cacheLock.withLock {
       guard var found = cache[key] else { return nil }
       usage += 1
@@ -33,7 +33,7 @@ final class PitchedAudio {
     }
   }
 
-  private static func remember(_ audio: PitchedAudio, as key: String, size: Int64) -> PitchedAudio {
+  private static func remember(_ audio: ProcessedAudio, as key: String, size: Int64) -> ProcessedAudio {
     guard size <= cacheLimit else { return audio }
     return cacheLock.withLock {
       if let previous = cache[key]?.audio { return previous }
@@ -49,13 +49,14 @@ final class PitchedAudio {
   }
   static func make(
     _ asset: AVURLAsset, track: AVAssetTrack, range: CMTimeRange, semitones: Double,
-    cancelled: () -> Bool
-  ) throws -> PitchedAudio {
+    denoise: Double, cancelled: () -> Bool
+  ) throws -> ProcessedAudio {
     let props = try asset.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
     let key =
-      "\(asset.url.standardizedFileURL.path)|\(props.fileSize ?? 0)|\(props.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(track.trackID)|\(range.start.seconds.bitPattern)|\(range.duration.seconds.bitPattern)|\(semitones.bitPattern)"
+      "\(asset.url.standardizedFileURL.path)|\(props.fileSize ?? 0)|\(props.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(track.trackID)|\(range.start.seconds.bitPattern)|\(range.duration.seconds.bitPattern)|\(semitones.bitPattern)|\(denoise.bitPattern)"
     if let cached = hit(key) { return cached }
-    let storage = try MediaScratch.shared.make(.pitch)
+    let needsDenoise = denoise > 0
+    let storage = try MediaScratch.shared.make(.caf)
     defer { withExtendedLifetime(storage) {} }
     let destination = storage.url
     let reader = try AVAssetReader(asset: asset)
@@ -67,7 +68,7 @@ final class PitchedAudio {
       throw EditError.message(L("无法读取音频格式。"))
     }
     let rawPCM =
-      original.mFormatID == kAudioFormatLinearPCM && original.mBytesPerFrame > 0
+      !needsDenoise && original.mFormatID == kAudioFormatLinearPCM && original.mBytesPerFrame > 0
       && (original.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
     let settings: [String: Any] = [
       AVSampleRateKey: original.mSampleRate, AVNumberOfChannelsKey: Int(original.mChannelsPerFrame),
@@ -84,6 +85,7 @@ final class PitchedAudio {
     }
     var file: AudioFileID?
     var position: Int64 = 0
+    var sampleRate = original.mSampleRate
     defer { if let file { AudioFileClose(file) } }
     while let sample = output.copyNextSampleBuffer() {
       if cancelled() {
@@ -98,7 +100,8 @@ final class PitchedAudio {
         else { throw EditError.message(L("不支持该音频格式。")) }
         let hz = format.mSampleRate
         if file == nil {
-          format.mSampleRate *= pow(2, semitones / 12)
+          sampleRate = hz
+          if !needsDenoise { format.mSampleRate *= pow(2, semitones / 12) }
           guard
             AudioFileCreateWithURL(
               destination as CFURL, kAudioFileCAFType, &format, .eraseFile, &file) == noErr
@@ -130,8 +133,58 @@ final class PitchedAudio {
       AudioFileClose(outputFile)
       file = nil
     }
-    let result = PitchedAudio(storage: storage)
-    let size = try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize
+    let outputFile = needsDenoise
+      ? try removeNoise(from: storage.url, sampleRate: sampleRate, strength: denoise,
+                        semitones: semitones, cancelled: cancelled)
+      : storage
+    let result = ProcessedAudio(storage: outputFile)
+    let size = try? outputFile.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
     return size.map { remember(result, as: key, size: Int64($0)) } ?? result
+  }
+
+  private static func removeNoise(
+    from input: URL, sampleRate: Double, strength: Double, semitones: Double, cancelled: () -> Bool
+  ) throws -> MediaScratch.File {
+    guard !cancelled() else { throw EditError.message(L("音频处理已取消。")) }
+    let helper = WebMImport.helper
+    guard FileManager.default.isExecutableFile(atPath: helper.path) else {
+      throw EditError.message(L("无法找到本地去噪工具。"))
+    }
+    let output = try MediaScratch.shared.make(.caf)
+    let log = try MediaScratch.shared.make(.log)
+    try Data().write(to: log.url)
+    let diagnostics = try FileHandle(forWritingTo: log.url)
+    defer { try? diagnostics.close() }
+    // The bundled filter emits two hops of latency. Pad before it and trim
+    // afterwards in samples to preserve both timing and the full audio tail.
+    let latency = 2 * Int(sampleRate / 80)
+    let reduction = max(0.01, 30 * strength)
+    let floor = -48 + 18 * strength
+    var filter = "apad=pad_len=\(latency),afftdn=nr=\(reduction):nf=\(floor):gs=5,"
+      + "atrim=start_sample=\(latency),asetpts=PTS-STARTPTS"
+    if semitones != 0 {
+      let newRate = Int((sampleRate * pow(2, semitones / 12)).rounded())
+      filter += ",asetrate=\(newRate)"
+    }
+    let process = Process()
+    process.executableURL = helper
+    process.arguments = [
+      "-hide_banner", "-nostdin", "-loglevel", "error", "-i", input.path, "-af", filter,
+      "-c:a", "pcm_s16le", "-f", "caf", output.url.path,
+    ]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = diagnostics
+    process.qualityOfService = .userInitiated
+    try process.run()
+    while process.isRunning && !cancelled() { Thread.sleep(forTimeInterval: 0.02) }
+    if process.isRunning { process.terminate() }
+    process.waitUntilExit()
+    if cancelled() { throw EditError.message(L("音频处理已取消。")) }
+    guard process.terminationStatus == 0 else {
+      let details = (try? String(contentsOf: log.url, encoding: .utf8)) ?? ""
+      throw EditError.message(L("音频去噪失败。") + " " + String(details.suffix(500)))
+    }
+    return output
   }
 }

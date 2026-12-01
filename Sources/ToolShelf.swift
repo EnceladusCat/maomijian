@@ -492,39 +492,52 @@ struct TransitionPanel: View {
 private struct SlideEntrancePanel: View {
   let e: Editor
   @ObservedObject var updates: PanelUpdates
-  @State private var frames = 15
-  private var items: [Clip] { e.p.clips.filter(\.supportsMotion).sorted { $0.start < $1.start } }
-  private var target: Clip? {
-    if let c = e.clip, c.supportsMotion { return c }
-    return items.first { $0.start <= e.transport.frame && e.transport.frame < $0.end }
-      ?? items.first
-  }
-  private func update(_ c: Clip?) {
-    frames = c.flatMap { $0.entranceFrames > 0 ? $0.entranceFrames : nil } ?? 15
-  }
+  @State private var frames: Int? = 15
+
   var body: some View {
-    if let c = target {
-      SectionName(name: L("目标片段"))
-      let choices = items
-      MenuField(
-        title: L("滑入目标"), choices: choices.map { tc($0.start) + "  " + e.p.name($0) },
-        selectedIndex: choices.firstIndex { $0.id == c.id } ?? 0
-      ) { e.selected = choices[$0].id }
-      .frame(height: 21)
+    let items = e.p.clips.filter(\.supportsMotion).sorted { $0.start < $1.start }
+    let selected = e.selectedClips.filter(\.supportsMotion)
+    let fallback = items.first { ($0.start..<$0.end).contains(e.transport.frame) } ?? items.first
+    let targets = selected.isEmpty ? fallback.map { [$0] } ?? [] : selected
+    if let first = targets.first {
+      let ids = targets.map(\.id)
+      let durations = targets.map(\.entranceFrames)
+      let hasSlide = durations.contains { $0 > 0 }
+      if e.selectedIDs.count > 1 && !selected.isEmpty {
+        SectionName(name: L("动画 · \(targets.count) 个片段"))
+      } else {
+        SectionName(name: L("目标片段"))
+        MenuField(
+          title: L("滑入目标"), choices: items.map { tc($0.start) + "  " + e.p.name($0) },
+          selectedIndex: items.firstIndex { $0.id == first.id } ?? 0
+        ) { e.selected = items[$0].id }
+        .frame(height: 21)
+      }
       NumberRow(
-        label: L("滑入时长"), value: Double(frames) / 30, range: 1.0 / 30...10, unit: L("秒"), precision: 2
-      ) { frames = max(1, Int(($0 * 30).rounded())) }
-      Button(c.entranceFrames > 0 ? L("更新滑入") : L("添加滑入")) {
-        e.selected = c.id
-        e.edit(c.id) { $0.setSlide(frames) }
-        e.seek(c.start)
-      }.buttonStyle(PrimaryButton()).onAppear { update(c) }.onChange(of: c.id) { _ in update(c) }
-      if c.entranceFrames > 0 {
-        Button(L("移除滑入")) { e.edit(c.id) { $0.setSlide(0) } }
+        label: L("滑入时长"), value: Double(frames ?? 15) / Double(fps),
+        range: 1.0 / Double(fps)...10, unit: L("秒"), precision: 2, mixed: frames == nil
+      ) { frames = max(1, Int(($0 * Double(fps)).rounded())) }
+      Button(hasSlide ? L("更新滑入") : L("添加滑入")) {
+        finishWorkspaceTextEditing()
+        guard let frames else { return }
+        if selected.isEmpty { e.selected = first.id }
+        e.editMotion(Set(ids)) { $0.setSlide(frames) }
+        e.seek(targets.map(\.start).min() ?? first.start)
+      }.buttonStyle(PrimaryButton()).disabled(frames == nil)
+      if hasSlide {
+        Button(L("移除滑入")) { e.editMotion(Set(ids)) { $0.setSlide(0) } }
       }
       Text(L("片段从画面左侧滑入。可以与摇晃同时使用。")).font(.caption).foregroundStyle(UI.muted)
+        .onAppear { update(durations) }
+        .onChange(of: ids) { _ in update(durations) }
+        .onChange(of: durations) { value in update(value) }
     } else {
       Text(L("请先添加视频、文字、图形或字幕。")).foregroundStyle(UI.muted)
     }
+  }
+
+  private func update(_ durations: [Int]) {
+    let first = durations.first ?? 0
+    frames = durations.allSatisfy { $0 == first } ? (first > 0 ? first : 15) : nil
   }
 }

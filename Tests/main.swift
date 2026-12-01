@@ -100,6 +100,20 @@ do {
 print("Passed long preview failure handling and stale item isolation.")
 
 do {
+  let drag = ReadbackPreview.Mode.scrub(UUID())
+  precondition(drag.accepts(102, for: 112, showing: 98))
+  precondition(drag.accepts(102, for: 90, showing: 109))
+  precondition(!drag.accepts(102, for: 90, showing: 90))
+  precondition(drag != .scrub(UUID()) && drag != .exact)
+  precondition(!ReadbackPreview.Mode.exact.accepts(102, for: 103, showing: 100))
+  precondition(ReadbackPreview.Mode.exact.accepts(103, for: 103, showing: 103))
+  precondition(ReadbackPreview.Mode.playback.accepts(102, for: 108, showing: 99))
+  precondition(!ReadbackPreview.Mode.playback.accepts(102, for: 117, showing: 99))
+  precondition(!ReadbackPreview.Mode.playback.accepts(112, for: 108, showing: 99))
+}
+print("Passed drag preview publication, reversing to a displayed frame, and exact release bounds.")
+
+do {
   let target = TimelineFileDropTarget(bounds: CGRect(x: 80, y: 410, width: 440, height: 200),
     first: 120, pointsPerFrame: 2)
   precondition(target.frame(at: CGPoint(x: 100, y: 500)) == 130)
@@ -314,7 +328,7 @@ let afterScrubBoundary = AVMutableVideoCompositionInstruction()
 afterScrubBoundary.timeRange = CMTimeRange(start: time(100), duration: time(40))
 scrubVideo.instructions = [beforeScrubBoundary, afterScrubBoundary]
 let scrubComposition = Composition(graph: MediaGraph(asset: AVMutableComposition(), audio: AVMutableAudioMix(),
-  sources: [:], clock: 0, pitchFiles: [], stills: [:]), video: scrubVideo)
+  sources: [:], clock: 0, processedAudio: [], stills: [:]), video: scrubVideo)
 let tailTolerance = scrubComposition.scrubTolerance(at: 99)
 precondition(tailTolerance.before == time(12) && tailTolerance.after == .zero)
 let headTolerance = scrubComposition.scrubTolerance(at: 100)
@@ -636,7 +650,7 @@ do {
   let video = Clip(kind: .video, start: 35_900, length: 120)
   let composition = AVMutableVideoComposition()
   let graph = MediaGraph(asset: AVMutableComposition(), audio: AVMutableAudioMix(),
-    sources: [:], clock: 1, pitchFiles: [], stills: [:])
+    sources: [:], clock: 1, processedAudio: [], stills: [:])
   let painter = FramePainter(Project(), size, preview: true)
   let playback = PreviewPlayback()
   func slice(_ start: Int, _ end: Int, _ clips: [Clip], preview: Bool = true) -> Slice {
@@ -1394,6 +1408,103 @@ precondition(joinedGroup.transitionEffect(internalCut) == ClipEdgeEffect(style: 
 precondition(joinedGroup.transitionEffect(headOfGroup)?.style == .dissolve)
 precondition(joinedGroup.transitionEffect(tailOfGroup)?.style == .dissolve)
 print("Passed grouped transition pixels, outer-edge application, movement and direct seam replacement.")
+
+do {
+  var project = Project()
+  let a = Clip(kind: .rectangle, start: 0, length: 480)
+  let b = Clip(kind: .ellipse, start: 480, length: 480)
+  project.clips = [a, b]
+  let join = TransitionTarget.join(b.id)
+  try project.updateTransition(join, frames: 210, style: .dissolve)
+  let saved = try JSONEncoder().encode(project)
+  let restored = try JSONDecoder().decode(Project.self, from: saved).checked()
+  precondition(restored.transitionEffect(join)?.frames == 210)
+  precondition(restored.clips.map(\.start) == [0, 480] && restored.duration == 960)
+
+  try project.updateTransition(join, frames: 0)
+  let entry = EdgeTarget(clipID: a.id, end: .head)
+  let exit = EdgeTarget(clipID: a.id, end: .tail)
+  try project.setEdgeEffect(entry, frames: 195, style: .dissolve)
+  try project.setEdgeEffect(exit, frames: 105, style: .unfold)
+  let rawEdges = [TransitionTarget.edge(entry), .edge(exit)]
+  try project.placeTransition(.comparison, on: rawEdges)
+  precondition(project.transitionEffect(rawEdges[0]) == ClipEdgeEffect(style: .comparison, frames: 195))
+  precondition(project.transitionEffect(rawEdges[1]) == ClipEdgeEffect(style: .comparison, frames: 105))
+
+  var early = Clip.annotation(.rectangle, at: 0)
+  early.length = 300
+  early.startEffect = ClipEdgeEffect(style: .dissolve, frames: 240)
+  var late = Clip.annotation(.ellipse, at: 180)
+  late.length = 180
+  late.endEffect = ClipEdgeEffect(style: .unfold, frames: 180)
+  project.clips = [early, late]
+  project.group([early.id, late.id])
+  let edges = GroupTransitionEdges(project.clips)
+  let start = edges.range(of: project.clips[0], at: .head)!
+  let finish = edges.range(of: project.clips[1], at: .tail)!
+  precondition(start == 0..<206 && finish == 206..<360)
+  let headTarget = TransitionTarget.edge(EdgeTarget(clipID: early.id, end: .head))
+  let tailTarget = TransitionTarget.edge(EdgeTarget(clipID: late.id, end: .tail))
+  precondition(project.transitionEffect(headTarget) == ClipEdgeEffect(style: .dissolve, frames: 206))
+  precondition(project.transitionEffect(tailTarget) == ClipEdgeEffect(style: .unfold, frames: 154))
+  try project.updateTransition(headTarget, frames: 100, style: .warp)
+  precondition(project.transitionEffect(headTarget) == ClipEdgeEffect(style: .warp, frames: 100))
+  precondition(project.transitionEffect(tailTarget) == ClipEdgeEffect(style: .unfold, frames: 180))
+  precondition(project.clips.map(\.start) == [0, 180] && project.duration == 360)
+}
+print("Passed seven-second transitions and independent group endpoint timing.")
+
+do {
+  var first = Clip(kind: .video, start: 0, length: 300)
+  first.filters = [ClipFilter(look: .camera), ClipFilter(look: .vhs), ClipFilter(look: .camera, amount: 0.3)]
+  var second = Clip(kind: .video, start: 60, length: 300)
+  second.filters = [ClipFilter(look: .camera), ClipFilter(look: .camera, amount: 0.7)]
+  let selection = FilterSelection([first, second])
+  let secondCamera = FilterSlot(look: .camera, occurrence: 1)
+  precondition(selection.values[secondCamera]?.map(\.amount) == [0.3, 0.7])
+  precondition(secondCamera.index(in: first.filters) == 2 && secondCamera.index(in: second.filters) == 1)
+  precondition(!selection.canReorder && FilterSelection([first, first]).canReorder)
+  precondition(selection.values[FilterSlot(look: .vhs, occurrence: 0)]?.count == 1)
+
+  let editor = Editor()
+  let asset = Media(path: "/Group filter fixture.mp4", frames: 360, video: true, audio: false)
+  first.asset = asset.id
+  second.asset = asset.id
+  first.x = 0.22
+  second.x = 0.71
+  let unselected = Clip(kind: .video, asset: asset.id, start: 90, length: 300)
+  editor.change {
+    $0.assets = [asset]
+    $0.clips = [first, second, unselected]
+    $0.group([first.id, second.id])
+  }
+  let original = editor.p
+  editor.selected = first.id
+  let ids = Set(editor.selectedIDs)
+  precondition(ids == Set([first.id, second.id]))
+  editor.editFilterStacks(ids) { filters in
+    if let index = secondCamera.index(in: filters) { filters[index].amount = 0.6 }
+  }
+  precondition(editor.p.clips[0].filters.map(\.amount) == [1, 1, 0.6])
+  precondition(editor.p.clips[1].filters.map(\.amount) == [1, 0.6])
+  precondition(editor.p.clips[2] == unselected)
+  editor.undo()
+  precondition(editor.p == original)
+
+  editor.setMotion(.shake, for: ids)
+  editor.editMotion(ids) { $0.setSlide(45) }
+  precondition(editor.p.clips.prefix(2).allSatisfy { $0.motion == .shake && $0.entranceFrames == 45 })
+  editor.beginPathDrawing(for: first.id)
+  editor.finishPathDrawing(for: first.id, stroke: [CGPoint(x: 10, y: 10), CGPoint(x: 90, y: 45)],
+                           canvas: CGSize(width: 100, height: 100))
+  precondition(editor.p.clips.prefix(2).allSatisfy { $0.motion == .path && $0.entranceFrames == 45 })
+  precondition(editor.p.clips[0].motionPath == editor.p.clips[1].motionPath)
+  precondition(editor.p.clips.map(\.x) == [0.22, 0.71, unselected.x])
+  editor.undo()
+  precondition(editor.p.clips.prefix(2).allSatisfy { $0.motion == .shake && $0.entranceFrames == 45 })
+
+}
+print("Passed mixed group filters, batch undo, slide, shake and relative motion paths.")
 
 var layeredSeam = twoScenes
 let cutFrame = 60
@@ -2537,6 +2648,53 @@ targetAudio.syncAudioVisualizations()
 precondition(targetAudio.clips[0].audioVisualization?.source == nil)
 print("Passed audio-only eligibility, source offsets and speed, mute, cut and move timing, waveform styles, clipboard and persistence.")
 
+do {
+  var source = Clip(kind: .audio, start: 10, length: 30, offset: 4)
+  source.volume = 0.5
+  var peaks = [UInt8](repeating: 0, count: 60)
+  peaks[6] = 204
+  let waveform = AudioWaveform(frames: 60, peaks: peaks)
+  let segment = AudioSignal(clip: source, wave: waveform)
+  let single = AudioSignalTrack([segment])
+  let mix = AudioSignalTrack([segment, segment])
+  precondition(single.pulse(at: 11) == 0)
+  precondition(abs(single.pulse(at: 12) - 0.4) < 1e-10)
+  precondition(abs(single.pulse(at: 13) - 0.336) < 1e-10)
+  precondition(single.pulse(at: 18) == 0)
+  precondition(abs(mix.pulse(at: 12) - sqrt(0.32)) < 1e-10)
+  try source.retime(2)
+  precondition(AudioSignalTrack([AudioSignal(clip: source, wave: waveform)]).pulse(at: 11) == 0.4)
+  source.volume = 0
+  precondition(AudioSignalTrack([AudioSignal(clip: source, wave: waveform)]).pulse(at: 11) == 0)
+
+  var art = Clip.annotation(.rectangle, at: 0)
+  art.motion = .audioPulse
+  art.audioMotion = AudioMotion(trackID: "audio0", strength: 0.5)
+  art.shapeAppearance = ShapeAppearance(fill: .solid)
+  let sourceID = AudioMotionSource.track("audio0")
+  var project = Project()
+  project.clips = [art]
+  let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(restored.clips.first?.audioMotion == art.audioMotion)
+  var copied = Clip.annotation(.ellipse, at: 0)
+  copied.applyProperties(from: art)
+  precondition(copied.motion == .audioPulse && copied.audioMotion == art.audioMotion)
+  precondition(art.placement(at: 12, canvas: graphicsSize, audioLevel: 0.4).scale == 1.2)
+  let preview = FramePainter(project, graphicsSize, preview: true, audioMotionSignals: [sourceID: single])
+  let export = FramePainter(project, graphicsSize, audioMotionSignals: [sourceID: single])
+  func pixels(_ painter: FramePainter, at frame: Int) -> Data {
+    let g = bitmap(Int(graphicsSize.width), Int(graphicsSize.height))!
+    painter.paint(g, frame: frame, active: [art]) { _ in nil }
+    g.flush()
+    return Data(bytes: g.data!, count: g.bytesPerRow * g.height)
+  }
+  precondition(preview.audioMotionLevel(for: art, at: 12) == 0.4)
+  precondition(pixels(preview, at: 11) == pixels(preview, at: 18))
+  precondition(pixels(preview, at: 12) != pixels(preview, at: 11))
+  precondition(pixels(preview, at: 12) == pixels(export, at: 12))
+}
+print("Passed audio pulse timing, release, mix, trim, retiming, mute, property copying and preview/export parity.")
+
 if let root = ProcessInfo.processInfo.environment["MAOMI_AUDIO_VIS_QA"] {
   let folder = URL(fileURLWithPath: root, isDirectory: true)
   let input = try inspect(folder.appendingPathComponent("Pulse.wav"))
@@ -2562,7 +2720,7 @@ if let root = ProcessInfo.processInfo.environment["MAOMI_AUDIO_VIS_QA"] {
   _ = realProject.addAudioVisualization(for: audioOnly.id, style: .area)
   _ = realProject.addAudioVisualization(for: voiced.id, style: .bars)
   precondition(realProject.addAudioVisualization(for: silent.id, style: .bars) == nil)
-  let signals = audioSignals(in: realProject) { false }
+  let signals = audioSignals(in: realProject) { false }.visualizations
   let painter = FramePainter(realProject, graphicsSize, audioSignals: signals)
   precondition(signals.count == 2)
   for (index, clip) in realProject.clips.filter({ $0.kind == .audioVisual }).enumerated() {
@@ -2572,6 +2730,151 @@ if let root = ProcessInfo.processInfo.environment["MAOMI_AUDIO_VIS_QA"] {
     try NSBitmapImageRep(cgImage: g.makeImage()!).representation(using: .png, properties: [:])!
       .write(to: folder.appendingPathComponent("Visual-\(index).png"))
   }
+  let tracks = realProject.timelineTracks(joins: realProject.joins)
+  let audioTrack = tracks.first { $0.clips.contains { $0.id == audioOnly.id } }!.id
+  let videoTrack = tracks.first { $0.clips.contains { $0.id == voiced.id } }!.id
+  var square = Clip.annotation(.rectangle, at: 0)
+  square.color = "#F9B67B"
+  square.x = 0.38
+  square.w = 0.14
+  square.h = 0.14
+  square.length = voiced.end
+  square.shapeAppearance = ShapeAppearance(fill: .solid)
+  square.motion = .audioPulse
+  square.audioMotion = AudioMotion(trackID: audioTrack)
+  var circle = Clip.annotation(.ellipse, at: 0)
+  circle.color = "#98E5C6"
+  circle.x = 0.60
+  circle.w = 0.14
+  circle.h = 0.14
+  circle.length = voiced.end
+  circle.shapeAppearance = ShapeAppearance(fill: .solid)
+  circle.motion = .audioPulse
+  var mark = square
+  mark.id = UUID()
+  mark.x = 0.82
+  mark.audioMotion = AudioMotion(trackID: videoTrack)
+  realProject.clips += [square, circle, mark]
+  let waves = audioSignals(in: realProject) { false }.motion
+  precondition(waves[.track(audioTrack)]!.pulse(at: 94) > 0.6)
+  precondition(waves[.track(videoTrack)]!.pulse(at: 94) == 0)
+  let reversed = voiced.start + 94
+  precondition(waves[.track(audioTrack)]!.pulse(at: reversed) == 0)
+  precondition(waves[.track(videoTrack)]!.pulse(at: reversed) > 0.6)
+  precondition(waves[.mix]!.pulse(at: reversed) == waves[.track(videoTrack)]!.pulse(at: reversed))
+  try realProject.write(to: folder.appendingPathComponent("Audio Pulse.framecut"))
+  realProject.clips[1].volume = 0
+  let muted = audioSignals(in: realProject) { false }.motion
+  precondition(muted[.track(videoTrack)] == nil && muted[.mix]!.pulse(at: reversed) == 0)
+  realProject.clips[1].volume = 1
+  realProject.clips.removeLast(3)
   try realProject.write(to: folder.appendingPathComponent("Audio Visualizers.framecut"))
   print("Passed PCM and AAC decoding, silent video eligibility, decoded waveform timing and cache reuse.")
 }
+
+do {
+  let asset = Media(path: "/Fade test.wav", frames: 180, video: false, audio: true)
+  let dry = Clip(kind: .audio, asset: asset.id, start: 10, length: 120)
+  var clip = dry
+  clip.audioFadeInFrames = 30
+  clip.audioFadeOutFrames = 60
+  clip.denoiseAmount = 0.5
+  let fade = AudioFades(clip)
+  precondition(fade.gain(at: 10) == 0 && fade.gain(at: 25) == 0.5 && fade.gain(at: 60) == 1)
+  precondition(fade.gain(at: 100) == 0.5 && fade.gain(at: 130) == 0)
+  precondition(!dry.sameSource(as: clip))
+  let mixed = AVMutableAudioMixInputParameters()
+  fade.apply(volume: 0.65, to: mixed)
+  var start: Float = -1, end: Float = -1
+  var span = CMTimeRange.invalid
+  precondition(mixed.getVolumeRamp(for: time(20), startVolume: &start, endVolume: &end, timeRange: &span))
+  precondition(start == 0 && end == 0.65 && span.start == time(10) && span.end == time(40))
+  precondition(mixed.getVolumeRamp(for: time(100), startVolume: &start, endVolume: &end, timeRange: &span))
+  precondition(start == 0.65 && end == 0 && span.start == time(70) && span.end == time(130))
+  var copied = dry
+  copied.applyProperties(from: clip, sharedAudio: true)
+  precondition(copied == clip)
+  var short = clip
+  short.length = 6
+  let compressed = AudioFades(short)
+  precondition(compressed.fadeIn == 2 && compressed.fadeOut == 4 && compressed.gain(at: 12) == 1)
+  var project = Project()
+  project.assets = [asset]
+  project.clips = [clip]
+  let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(restored == project)
+  _ = project.cut(clip.id, at: 55)
+  precondition(project.clips[0].audioFadeInFrames == 30 && project.clips[0].audioFadeOutFrames == nil)
+  precondition(project.clips[1].audioFadeInFrames == nil && project.clips[1].audioFadeOutFrames == 60)
+  precondition(project.clips.allSatisfy { $0.denoise == 0.5 })
+}
+print("Passed audio fade boundaries, shared audio mix ramps, overlap, splitting and property copying.")
+
+if let root = ProcessInfo.processInfo.environment["MAOMI_AUDIO_EDIT_QA"] {
+  let folder = URL(fileURLWithPath: root, isDirectory: true)
+  let tone = try inspect(folder.appendingPathComponent("Tone.wav"))
+  var faded = Clip(kind: .audio, asset: tone.id, start: 0, length: tone.frames)
+  faded.audioFadeInFrames = 45
+  faded.audioFadeOutFrames = 45
+  let adjacent = Clip(kind: .audio, asset: tone.id, start: faded.end, length: tone.frames)
+  var fadeProject = Project()
+  fadeProject.assets = [tone]
+  fadeProject.clips = [faded, adjacent]
+  try ExportJob().runAudio(fadeProject, to: folder.appendingPathComponent("Fades.m4a")) { _ in }
+
+  let video = try inspect(folder.appendingPathComponent("Noisy-Video.mov"))
+  var clip = Clip(kind: .video, asset: video.id, start: 0, length: video.frames)
+  var project = Project()
+  project.assets = [video]
+  project.clips = [clip]
+  try ExportJob().runAudio(project, to: folder.appendingPathComponent("Dry.m4a")) { _ in }
+  clip.denoiseAmount = 0.5
+  project.clips[0] = clip
+  let built = try buildComposition(project, short: 360, preview: true, playback: PreviewPlayback())
+  let item = built.item()
+  precondition(item.audioMix?.inputParameters.count == 1 && built.graph.processedAudio.count == 1)
+  let repeated = try buildMediaGraph(project, includeVideo: false) { false }
+  precondition(repeated.processedAudio[0] === built.graph.processedAudio[0])
+  try ExportJob().runAudio(project, to: folder.appendingPathComponent("Denoised.m4a")) { _ in }
+  try project.write(to: folder.appendingPathComponent("Denoised.framecut"))
+  try clip.retime(1.5)
+  clip.pitchSemitones = 4
+  clip.audioFadeInFrames = 30
+  project.clips[0] = clip
+  let pitched = try buildMediaGraph(project, includeVideo: false) { false }
+  precondition(pitched.asset.duration == time(clip.length))
+  try ExportJob().runAudio(project, to: folder.appendingPathComponent("All-Effects.m4a")) { _ in }
+  print("Passed native audio effects in preview setup and M4A export with video audio, denoise caching and retiming.")
+}
+
+do {
+  let media = Media(path: "/Vocal source.mov", frames: 600, video: true, audio: true)
+  var source = Clip(kind: .video, asset: media.id, start: 85, length: 180, offset: 30)
+  source.speed = 1.5
+  source.sourceSpan = 270
+  source.volume = 0.8
+  source.audioFadeInFrames = 15
+  source.denoiseAmount = 0.4
+  let stems = [
+    Media(path: "/Vocals.caf", frames: 180, video: false, audio: true),
+    Media(path: "/Accompaniment.caf", frames: 180, video: false, audio: true),
+  ]
+  var project = Project()
+  project.assets = [media]
+  project.clips = [source]
+  let edited = source
+  source.start += 1
+  precondition(project.insertVocalStems(stems, for: source).isEmpty)
+  precondition(project.clips == [edited])
+  let added = project.insertVocalStems(stems, for: edited)
+  precondition(added.count == 2 && project.duration == edited.end)
+  precondition(project.clips[0].id == edited.id && project.clips[0].volume == 0)
+  precondition(project.clips[0].sourceIn == edited.sourceIn && project.clips[0].effectiveRate == 1.5)
+  precondition(added.allSatisfy {
+    $0.start == edited.start && $0.end == edited.end && $0.rate == 1 && $0.offset == 0
+      && $0.audioFamily == edited.audioFamily && $0.audioFadeInFrames == nil && $0.denoise == 0
+  })
+  let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(decoded == project)
+}
+print("Passed vocal stem insertion, edited source safety, alignment, original mute and project persistence.")

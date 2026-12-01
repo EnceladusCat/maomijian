@@ -343,7 +343,9 @@ private struct TimelineLaneContents: View {
     let clip = piece.clip
     let origin = selected.contains(clip.id) ? movedFirst : first
     return ForEach(ClipEnd.allCases, id: \.self) { side in
-      if let effect = clip.effect(at: side), let range = clip.transitionRange(at: side) {
+      if let effect = clip.effect(at: side),
+        let range = e.timelineLayout.groupTransitionEdges.range(of: clip, at: side)
+      {
         TransitionMarker(
           editor: e, target: .edge(EdgeTarget(clipID: clip.id, end: side)),
           effect: effect, range: range, anchor: side == .head ? clip.start : clip.end,

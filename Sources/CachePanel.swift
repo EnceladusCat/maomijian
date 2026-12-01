@@ -46,7 +46,7 @@ struct CachePanel: View {
         let scratch = MediaScratch.shared
         let before = try scratch.bytesInUse()
         if clean {
-          PitchedAudio.clearCache()
+          ProcessedAudio.clearCache()
           try scratch.cleanAbandoned()
           let after = try scratch.bytesInUse()
           return (after, max(0, before - after))

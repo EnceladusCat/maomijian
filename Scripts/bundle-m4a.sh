@@ -46,15 +46,16 @@ meson install -C "$work/dav1d-build"
 
 cd "$work/ffmpeg-$version"
 export PKG_CONFIG_PATH="$work/dav1d-install/lib/pkgconfig"
-# The local helper converts WebM to editable media and exports WAV as AAC.
+# The local helper converts WebM, exports AAC and filters decoded CAF audio.
 ./configure --disable-everything --disable-autodetect --disable-network \
   --disable-asm --disable-doc --disable-debug --disable-ffplay --disable-ffprobe \
   --extra-cflags=-mmacosx-version-min=14.0 --extra-ldflags=-mmacosx-version-min=14.0 \
   --pkg-config-flags=--static --enable-libdav1d --enable-videotoolbox \
-  --enable-protocol=file --enable-demuxer=wav,matroska \
+  --enable-protocol=file --enable-demuxer=wav,matroska,caf \
   --enable-decoder=pcm_s16le,vp8,vp9,libdav1d,opus,vorbis \
   --enable-parser=vp8,vp9,av1,opus,vorbis \
-  --enable-encoder=aac,h264_videotoolbox --enable-muxer=ipod,mp4 --enable-filter=aresample,pad,scale
+  --enable-encoder=aac,h264_videotoolbox,pcm_s16le --enable-muxer=ipod,mp4,caf \
+  --enable-filter=aresample,pad,scale,apad,afftdn,atrim,asetpts,asetrate
 make -j 6 ffmpeg
 
 notices="$destination/Resources/AudioExport"

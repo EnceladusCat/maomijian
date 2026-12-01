@@ -109,6 +109,7 @@ enum Motion: String, CaseIterable, Codable {
   case none = "无"
   case shake = "摇晃"
   case slide = "滑入"
+  case audioPulse = "音感"
   case pushIn = "拉近"
   case pullOut = "拉远"
   case path = "自定义路径"
@@ -518,6 +519,8 @@ struct Clip: Identifiable, Codable, Equatable {
     id == other.id && asset == other.asset && kind == other.kind
       && start == other.start && length == other.length && sourceIn == other.sourceIn
       && sourceLength == other.sourceLength && volume == other.volume && pitch == other.pitch
+      && audioFadeInFrames == other.audioFadeInFrames && audioFadeOutFrames == other.audioFadeOutFrames
+      && denoise == other.denoise
       && from == other.from && fixedCutOffset == other.fixedCutOffset && blend == other.blend
   }
   var sourceIn: Double { Double(offset) + (sourceFraction ?? 0) }
@@ -541,9 +544,13 @@ struct Clip: Identifiable, Codable, Equatable {
     if kind.isMedia && timedSource {
       piece.setSource(sourceFrame(at: range.lowerBound), sourceFrame(at: range.upperBound))
     }
-    if range.upperBound != end { piece.endEffect = nil }
+    if range.upperBound != end {
+      piece.endEffect = nil
+      piece.audioFadeOutFrames = nil
+    }
     if range.lowerBound != start {
       piece.startEffect = nil
+      piece.audioFadeInFrames = nil
       piece.id = UUID()
       if kind == .timer { piece.timerPhase = (timerPhase ?? 0) + range.lowerBound - start }
       piece.editorial?.shiftReveal(by: start - range.lowerBound)
@@ -601,6 +608,10 @@ struct Clip: Identifiable, Codable, Equatable {
   var border: String { borderColor ?? "#FFFFFF" }
   static let defaultLensBorderWidth = 3.78
   var volume = 1.0
+  var audioFadeInFrames: Int?
+  var audioFadeOutFrames: Int?
+  var denoiseAmount: Double?
+  var denoise: Double { denoiseAmount ?? 0 }
   var scale = 1.65
   var zoomInFrames: Int?
   var zoomOutFrames: Int?
@@ -663,10 +674,17 @@ struct Clip: Identifiable, Codable, Equatable {
   var shakeAmplitude: Double?
   var shakeFrequency: Double?
   var motionZoom: Double?
+  var audioMotion: AudioMotion?
   var motionPath: MotionPath?
   var slideFrames: Int?
   var entranceFrames: Int { slideFrames ?? (motion == .slide ? motionFrames : 0) }
   var supportsMotion: Bool { kind == .video || (kind.isArt && !kind.isRegion) }
+
+  var unmodifiedFullFrame: Bool {
+    kind == .video && x == 0.5 && y == 0.5 && angle == 0 && opacity == 1 && displayScale == 1
+      && sourceCrop == nil && visualBorder == nil && pictureInset == nil && filters.isEmpty
+      && motion == .none && entranceFrames == 0
+  }
   mutating func setSlide(_ frames: Int) {
     if motion == .slide { motion = .none }
     slideFrames = frames
@@ -870,12 +888,15 @@ struct Project: Codable, Equatable {
         (c.kind == .video ? -4.0...5.0 : 0...1).contains(c.y),
         (0.01...2).contains(c.w), (0.01...2).contains(c.h), (0...1).contains(c.opacity),
         (0...3).contains(c.volume), (1...5).contains(c.scale), (-360...360).contains(c.angle),
+        (0...maxFrames).contains(c.audioFadeInFrames ?? 0), (0...maxFrames).contains(c.audioFadeOutFrames ?? 0),
+        (0...1).contains(c.denoise),
         (0...maxFrames).contains(c.entryFrames), (0...maxFrames).contains(c.exitFrames),
         (0...64).contains(c.lensBorderWidth ?? Clip.defaultLensBorderWidth),
         (0...300).contains(c.entranceFrames), (1...300).contains(c.motionFrames),
         c.shakeAmplitude.map({ (0...0.1).contains($0) }) != false,
         c.shakeFrequency.map({ (0.1...12).contains($0) }) != false,
         c.motionZoom.map({ (1...3).contains($0) }) != false,
+        c.audioMotion?.valid != false, c.motion != .audioPulse || c.supportsMotion,
         c.motion == .path ? (c.supportsMotion && c.motionPath?.valid == true) : c.motionPath == nil,
         (0.05...8).contains(c.displayScale), (0...1).contains(c.filterAmount ?? 1),
         c.filters.allSatisfy(\.valid),
@@ -885,8 +906,8 @@ struct Project: Codable, Equatable {
         c.textAppearance?.valid != false, c.textAnimation?.valid != false, c.timerSettings?.valid != false,
         c.shapeAppearance?.valid != false,
         (-maxFrames...2 * maxFrames).contains(c.timerPhase ?? 0),
-        [c.startEffect, c.endEffect].compactMap { $0 }.allSatisfy { (2...90).contains($0.frames) },
-        (0...90).contains(c.blend), (0...maxFrames).contains(c.fixedCutOffset ?? 0)
+        [c.startEffect, c.endEffect].compactMap { $0 }.allSatisfy { (2...maxFrames).contains($0.frames) },
+        (0...maxFrames).contains(c.blend), (0...maxFrames).contains(c.fixedCutOffset ?? 0)
       else { throw EditError.message(L("片段的时间或属性超出范围。")) }
       if c.kind == .chart, c.chart?.valid != true || c.chartAppearance?.valid == false {
         throw EditError.message(L("工程图表数据无效。"))
@@ -1097,7 +1118,11 @@ struct Project: Codable, Equatable {
       guard let join = joins.first(where: { $0.id == id && $0.active }) else { return nil }
       return ClipEdgeEffect(style: join.after.transitionStyle, frames: join.after.blend)
     case .edge(let edge):
-      return clips.first(where: { $0.id == edge.clipID })?.effect(at: edge.end)
+      guard let clip = clips.first(where: { $0.id == edge.clipID }), let effect = clip.effect(at: edge.end)
+      else { return nil }
+      let span = clip.groupID == nil ? clip.transitionRange(at: edge.end)
+        : GroupTransitionEdges(clips).range(of: clip, at: edge.end)
+      return span.map { ClipEdgeEffect(style: effect.style, frames: $0.count) }
     }
   }
   func transitionFrameLimit(_ target: TransitionTarget) -> Int {
@@ -1107,14 +1132,21 @@ struct Project: Codable, Equatable {
       guard let join = links.first(where: { $0.id == id }) else { return 0 }
       let previous = links.first { $0.id == join.before.id }?.frame ?? join.before.start
       let next = links.first { $0.before.id == id }?.frame ?? join.after.end
-      return min(90, join.frame - previous, next - join.frame)
+      return min(join.frame - previous, next - join.frame)
     case .edge(let edge):
       guard let c = clips.first(where: { $0.id == edge.clipID && $0.kind.supportsTransitions }),
         c.length >= 2
       else { return 0 }
-      let other = c.effect(at: edge.end == .head ? .tail : .head)
-      if other != nil && c.length < 4 { return 0 }
-      return min(90, c.length - min(c.length - 2, other?.frames ?? 0))
+      let opposite: ClipEnd = edge.end == .head ? .tail : .head
+      let local = c.effect(at: opposite)
+      if local != nil && c.length < 4 { return 0 }
+      let localLimit = c.length - min(c.length - 2, local?.frames ?? 0)
+      guard c.groupID != nil else { return localLimit }
+      let edges = GroupTransitionEdges(clips)
+      guard let other = edges.opposite(of: edge), other.id != c.id,
+        let range = edges.range(of: other, at: opposite) else { return localLimit }
+      let space = edge.end == .head ? range.lowerBound - c.start : c.end - range.upperBound
+      return min(localLimit, max(2, space))
     }
   }
   mutating func updateTransition(
@@ -1159,7 +1191,16 @@ struct Project: Codable, Equatable {
         if let c = next.clips.first(where: { $0.id == edge.clipID }) {
           let opposite = TransitionTarget.edge(
             EdgeTarget(clipID: edge.clipID, end: edge.end == .head ? .tail : .head))
-          if selected.contains(opposite) { duration = min(originalFrames, c.length / 2) }
+          if selected.contains(opposite) {
+            let pairedFrames = preferredFrames ?? transitionEffect(opposite)?.frames ?? 15
+            if c.length >= 4, originalFrames + pairedFrames > c.length {
+              let desiredHead = edge.end == .head ? originalFrames : pairedFrames
+              let share = Int((Double(c.length) * Double(desiredHead)
+                / Double(originalFrames + pairedFrames)).rounded())
+              let head = bound(share, 2, c.length - 2)
+              duration = edge.end == .head ? head : c.length - head
+            }
+          }
           if let join = next.joins.first(where: {
             $0.active && ($0.before.end == $0.frame && $0.after.start == $0.frame)
               && (edge.end == .head ? $0.after.id == c.id : $0.before.id == c.id)

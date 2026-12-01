@@ -124,6 +124,7 @@ final class Editor: ObservableObject {
   @Published var regionTool: Kind?
   @Published var cropID: UUID?
   @Published private(set) var pathDrawingID: UUID?
+  private var motionPathSelection: [UUID] = []
   @Published private(set) var backgroundColorPick: BackgroundColorPick?
   private var preparingBackgroundPick: UUID?
   @Published private(set) var mediaSizes = [UUID: CGSize]()
@@ -142,7 +143,7 @@ final class Editor: ObservableObject {
   @Published var selectedIDs: [UUID] = [] {
     didSet {
       if let canvasSelection, selectedIDs != [canvasSelection] { self.canvasSelection = nil }
-      if let pathDrawingID, selectedIDs != [pathDrawingID] { cancelPathDrawing() }
+      if pathDrawingID != nil, selectedIDs != motionPathSelection { cancelPathDrawing() }
       if let pick = backgroundColorPick, selectedIDs != [pick.clipID] { cancelBackgroundColorPick() }
     }
   }
@@ -355,6 +356,8 @@ final class Editor: ObservableObject {
   @Published var thumbnails = [UUID: NSImage]()
   let waveforms = WaveformStore()
   let automaticCaptions = AutomaticCaptions()
+  @Published private(set) var vocalSplitProgress: Double?
+  private var vocalSplitJob: Task<Void, Never>?
   let captionVoiceover = CaptionVoiceover()
   let imageEnhancement = ImageEnhancement()
   let recentProjects = RecentProjects()
@@ -468,6 +471,7 @@ final class Editor: ObservableObject {
 
   func pause() {
     stopTransport(keepScrubImage: false)
+    updateReadback(at: transport.frame)
   }
 
   private func stopTransport(keepScrubImage: Bool) {
@@ -487,6 +491,7 @@ final class Editor: ObservableObject {
     pendingAudition = nil
     if player.rate != 0 || transport.playing { player.pause() }
     if transport.playing { transport.playing = false }
+    readbackPreview.stopMotion()
     if status == L("预览缓冲中…") { status = L("就绪") }
   }
   func seek(_ f: Int) {
@@ -520,8 +525,8 @@ final class Editor: ObservableObject {
     let next = bound(frame, 0, timelineDuration)
     if transport.frame != next { transport.frame = next }
     let target = min(next, max(0, timelineDuration - 1))
-    if previewComposition?.usesReadbackPreview == true {
-      updateReadback(at: target)
+    if previewComposition?.usesReadbackPreview == true, let session = scrubSession {
+      updateReadback(at: target, mode: .scrub(session))
       return
     }
     let now = CACurrentMediaTime()
@@ -535,6 +540,7 @@ final class Editor: ObservableObject {
     scrubRefresh?.cancel()
     scrubRefresh = nil
     if let session = scrubSession, let request = fastScrubRequest(target) {
+      readbackPreview.stopMotion()
       if target != submittedScrubFrame {
         submittedScrubFrame = target
         scrubFrame = nil
@@ -553,6 +559,18 @@ final class Editor: ObservableObject {
       }
       return
     }
+    if let session = scrubSession, let composition = previewComposition,
+      let slice = composition.instruction(at: target) as? Slice,
+      slice.compositedClips.contains(where: { $0.kind == .video })
+    {
+      submittedScrubFrame = nil
+      scrubFrame = nil
+      scrubPreview.stopKeepingImage()
+      updateReadback(at: target, mode: .scrub(session))
+      return
+    }
+
+    readbackPreview.stopMotion()
     scrubPreview.clear()
     scrubFrame = target == submittedScrubFrame ? nil : target
     if !seekInFlight { seekLatestScrub() }
@@ -604,27 +622,45 @@ final class Editor: ObservableObject {
     let tolerance = previewComposition?.scrubTolerance(at: frame)
     player.seek(to: time(frame), toleranceBefore: tolerance?.before ?? .zero,
                 toleranceAfter: tolerance?.after ?? .zero) {
-      [weak self, weak item] _ in
+      [weak self, weak item] finished in
       DispatchQueue.main.async {
         guard let self, self.scrubSession == session, self.player.currentItem === item else {
           return
         }
         self.seekInFlight = false
         if self.scrubFrame == frame { self.scrubFrame = nil }
-        if self.scrubFrame != nil { self.seekLatestScrub() }
+        if self.scrubFrame != nil {
+          self.seekLatestScrub()
+        } else if finished && self.positionIs(frame) && self.previewComposition?.usesReadbackPreview == false {
+          self.readbackPreview.clear()
+        }
       }
     }
   }
-  private func updateReadback(at frame: Int) {
-    guard let composition = previewComposition, composition.usesReadbackPreview else { return }
+  private func positionIs(_ frame: Int) -> Bool {
+    min(transport.frame, max(0, timelineDuration - 1)) == frame
+  }
+
+  private func updateReadback(at frame: Int, mode requested: ReadbackPreview.Mode? = nil) {
+    let mode = requested ?? (transport.playing ? .playback : .exact)
+    guard let composition = previewComposition, composition.usesReadbackPreview || mode.isScrubbing else { return }
     let target = min(frame, max(0, timelineDuration - 1))
-    readbackPreview.show(composition, at: target, playing: transport.playing) { [weak self] in
+    let usesReadbackPreview = composition.usesReadbackPreview
+    readbackPreview.show(composition, at: target, mode: mode) { [weak self] in
       guard let self else { return }
       if let failure = self.readbackPreview.failure {
-        self.status = L("预览未就绪")
-        if self.readbackPreview.frame == nil { self.error = failure }
-      } else if self.status == L("预览未就绪") {
-        self.status = L("就绪")
+        if mode.isScrubbing {
+          if !usesReadbackPreview, self.positionIs(target) {
+            self.scrubFrame = target
+            if !self.seekInFlight { self.seekLatestScrub() }
+          }
+        } else {
+          self.status = L("预览未就绪")
+          if self.readbackPreview.frame == nil { self.error = failure }
+        }
+      } else {
+        if mode.isScrubbing && self.readbackPreview.frame != nil { self.scrubPreview.clear() }
+        if self.status == L("预览未就绪") { self.status = L("就绪") }
       }
     }
   }
@@ -633,7 +669,7 @@ final class Editor: ObservableObject {
     let id = UUID()
     exactSeek = id
     let target = min(transport.frame, max(0, timelineDuration - 1))
-    updateReadback(at: target)
+    updateReadback(at: target, mode: .exact)
     player.seek(to: time(target), toleranceBefore: .zero, toleranceAfter: .zero) {
       [weak self, weak item] finished in
       DispatchQueue.main.async {
@@ -651,15 +687,19 @@ final class Editor: ObservableObject {
           return
         }
         if self.status == L("预览定位中断，请重试") { self.status = L("就绪") }
+        let temporaryReadback = self.previewComposition?.usesReadbackPreview == false
+          && self.readbackPreview.frame != nil
         if self.playWhenReady {
           self.playWhenReady = false
           self.scrubPreview.clear()
+          if temporaryReadback { self.readbackPreview.clear() }
           self.player.play()
-        } else if self.scrubPreview.frame != nil {
+        } else if self.scrubPreview.frame != nil || temporaryReadback {
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / Double(fps)) {
             guard self.exactSeek == nil, self.scrubSession == nil, self.player.currentItem === item,
-              min(self.transport.frame, max(0, self.timelineDuration - 1)) == target else { return }
+              self.positionIs(target) else { return }
             self.scrubPreview.clear()
+            if temporaryReadback { self.readbackPreview.clear() }
           }
         }
       }
@@ -909,31 +949,64 @@ final class Editor: ObservableObject {
     cropID = c.id
   }
   func beginPathDrawing(for id: UUID) {
-    guard selectedIDs == [id], let c = clip, c.supportsMotion, c.length > 1 else { return }
+    guard let c = selectedClips.first(where: { $0.id == id && $0.supportsMotion && $0.length > 1 })
+    else { return }
     regionTool = nil
     cropID = nil
     seek(c.start)
+    motionPathSelection = selectedIDs
     pathDrawingID = id
   }
 
   func cancelPathDrawing() {
-    if pathDrawingID != nil { pathDrawingID = nil }
-  }
-
-  func finishPathDrawing(for id: UUID, stroke: [CGPoint], canvas: CGSize) {
-    guard pathDrawingID == id, selectedIDs == [id], let first = stroke.first,
-      let path = MotionPath(stroke: stroke, in: canvas) else { return }
-    cancelPathDrawing()
-    edit(id) { clip in
-      if clip.motion == .slide { clip.slideFrames = clip.entranceFrames }
-      clip.motion = .path
-      clip.motionPath = path
-      clip.x = bound(first.x / canvas.width, 0, 1)
-      clip.y = bound(first.y / canvas.height, 0, 1)
+    if pathDrawingID != nil {
+      motionPathSelection = []
+      pathDrawingID = nil
     }
   }
 
-  func previewPath(_ c: Clip) { previewRange(c.start..<c.end) }
+  func finishPathDrawing(for id: UUID, stroke: [CGPoint], canvas: CGSize) {
+    guard pathDrawingID == id, selectedIDs == motionPathSelection, let first = stroke.first,
+      let path = MotionPath(stroke: stroke, in: canvas) else { return }
+    let targets = Set(motionPathSelection)
+    cancelPathDrawing()
+    editMotion(targets) { clip in
+      guard clip.length > 1 else { return }
+      if clip.motion == .slide { clip.slideFrames = clip.entranceFrames }
+      clip.motion = .path
+      clip.motionPath = path
+      if targets.count == 1 {
+        clip.x = bound(first.x / canvas.width, 0, 1)
+        clip.y = bound(first.y / canvas.height, 0, 1)
+      }
+    }
+  }
+
+  func editMotion(_ ids: Set<UUID>, _ edit: (inout Clip) -> Void) {
+    change { project in
+      for i in project.clips.indices where ids.contains(project.clips[i].id) && project.clips[i].supportsMotion {
+        edit(&project.clips[i])
+      }
+    }
+  }
+
+  func setMotion(_ motion: Motion, for ids: Set<UUID>) {
+    guard motion != .path else { return }
+    cancelPathDrawing()
+    editMotion(ids) { clip in
+      if clip.motion == .slide { clip.slideFrames = clip.entranceFrames }
+      if motion == .shake && clip.motion != .shake && clip.shakeFrequency == nil {
+        clip.shakeFrequency = 8
+      }
+      clip.motion = motion
+      clip.motionPath = nil
+    }
+  }
+
+  func previewMotion(_ clips: [Clip]) {
+    guard let start = clips.map(\.start).min(), let end = clips.map(\.end).max() else { return }
+    previewRange(start..<end)
+  }
 
   func beginBackgroundColorPick(clipID: UUID, filterIndex: Int) {
     finishWorkspaceTextEditing()
@@ -1017,7 +1090,14 @@ final class Editor: ObservableObject {
   }
 
   func editSelectedFilters(_ edit: (inout [ClipFilter]) -> Void) {
-    let ids = Set(selectedIDs)
+    editFilterStacks(Set(selectedIDs), edit)
+    let clips = selectedClips.filter { $0.kind == .video }
+    if let clip = clips.first, !clips.contains(where: { ($0.start..<$0.end).contains(transport.frame) }) {
+      seek(clip.start)
+    }
+  }
+
+  func editFilterStacks(_ ids: Set<UUID>, _ edit: (inout [ClipFilter]) -> Void) {
     change { project in
       for i in project.clips.indices
       where ids.contains(project.clips[i].id) && project.clips[i].kind == .video {
@@ -1025,13 +1105,6 @@ final class Editor: ObservableObject {
         edit(&filters)
         if filters != project.clips[i].filters { project.clips[i].filters = filters }
       }
-    }
-    if let clip = selectedClips.first(where: { $0.kind == .video }),
-      !selectedClips.contains(where: {
-        $0.kind == .video && ($0.start..<$0.end).contains(transport.frame)
-      })
-    {
-      seek(clip.start)
     }
   }
   func add(_ kind: Kind) {
@@ -1326,6 +1399,71 @@ final class Editor: ObservableObject {
       change { $0 = next }
     } catch { self.error = error.localizedDescription }
   }
+  func editAudioEffects(_ ids: Set<UUID>, _ edit: (inout Clip) -> Void) {
+    change { project in
+      let media = project.mediaByID
+      for i in project.clips.indices {
+        let clip = project.clips[i]
+        guard ids.contains(clip.id), clip.kind.isMedia,
+          clip.kind == .audio || clip.asset.flatMap({ media[$0] })?.audio == true else { continue }
+        edit(&project.clips[i])
+      }
+    }
+  }
+
+  func startVocalSeparation(for clipID: UUID) {
+    guard vocalSplitJob == nil,
+      let source = p.clips.first(where: { $0.id == clipID && $0.kind.isMedia && $0.volume > 0 }),
+      let media = p.asset(source.asset), media.audio, !media.isStill else { return }
+    let snapshot = generation
+    vocalSplitProgress = 0
+    vocalSplitJob = Task { @MainActor [weak self] in
+      let worker = Task.detached(priority: .userInitiated) { [weak self] in
+        try await VocalSeparation.run(source: source, media: media) { [weak self] progress in
+          if self?.generation == snapshot { self?.vocalSplitProgress = progress }
+        }
+      }
+      defer {
+        if self?.generation == snapshot {
+          self?.vocalSplitProgress = nil
+          self?.vocalSplitJob = nil
+        }
+      }
+      do {
+        let output = try await withTaskCancellationHandler {
+          try await worker.value
+        } onCancel: {
+          worker.cancel()
+        }
+        guard !Task.isCancelled, let self, self.generation == snapshot else {
+          output.discard()
+          return
+        }
+        var next = self.p
+        let stems = next.insertVocalStems(output.tracks, for: source)
+        guard self.p.asset(source.asset) == media, !stems.isEmpty else {
+          output.discard()
+          self.status = L("片段已更改，请重新分离人声。")
+          return
+        }
+        let wasSelected = self.selectedIDs.contains(source.id)
+        self.change { $0 = next }
+        guard stems.allSatisfy({ stem in self.p.clips.contains { $0.id == stem.id } }) else {
+          output.discard()
+          return
+        }
+        output.tracks.forEach { self.loadWaveform($0) }
+        if wasSelected { self.selected = stems.first?.id }
+        self.status = L("已添加人声和伴奏轨道。")
+      } catch {
+        guard let self, self.generation == snapshot, !Task.isCancelled else { return }
+        self.error = error.localizedDescription
+      }
+    }
+  }
+
+  func cancelVocalSeparation() { vocalSplitJob?.cancel() }
+
   func detach() {
     guard var c = clip, c.kind == .video, c.volume > 0, p.asset(c.asset)?.audio == true else {
       return
@@ -1333,9 +1471,10 @@ final class Editor: ObservableObject {
     let id = c.id
     c.id = UUID()
     c.kind = .audio
-    if c.motion == .path {
+    if c.motion == .path || c.motion == .audioPulse {
       c.motion = .none
       c.motionPath = nil
+      c.audioMotion = nil
     }
     c.pictureInset = nil
     c.from = nil
@@ -1427,7 +1566,7 @@ final class Editor: ObservableObject {
         max(join.before.start, join.range.lowerBound - 7)..<min(join.after.end, join.range.upperBound + 9))
     case .edge(let edge):
       guard let clip = p.clips.first(where: { $0.id == edge.clipID }),
-        let range = clip.transitionRange(at: edge.end)
+        let range = timelineLayout.groupTransitionEdges.range(of: clip, at: edge.end)
       else { return }
       previewRange(max(0, range.lowerBound - 7)..<min(p.duration, range.upperBound + 9))
     }
@@ -1985,6 +2124,9 @@ final class Editor: ObservableObject {
   private func reset(_ next: Project, _ file: URL?, saved: Project? = nil, frame: Int = 0) {
     automaticCaptions.cancel()
     captionVoiceover.reset()
+    vocalSplitJob?.cancel()
+    vocalSplitJob = nil
+    vocalSplitProgress = nil
     imageEnhancement.cancel()
     timelineMarquee.cancel()
     libraryMarquee.cancel()

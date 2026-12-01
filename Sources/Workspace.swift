@@ -412,7 +412,8 @@ private struct CanvasControls: View {
       t.frame < c.end
     {
       let object = CanvasObject(clip: draft?.id == c.id ? draft ?? c : c, frame: t.frame, canvas: size,
-                                mediaSize: nil, style: captionStyle)
+                                mediaSize: nil, style: captionStyle,
+                                audioLevel: e.audioMotionLevel(for: c, at: t.frame))
       Path(object.path)
       .applying(object.transform)
       .stroke(UI.accent, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))

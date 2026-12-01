@@ -148,6 +148,55 @@ struct Inspector: View {
       }
     }
   }
+  @ViewBuilder private func audioEffects(_ clips: [Clip]) -> some View {
+    let media = e.p.mediaByID
+    let audible = clips.filter {
+      $0.kind.isMedia && ($0.kind == .audio || $0.asset.flatMap { media[$0] }?.audio == true)
+    }
+    if let first = audible.first {
+      let ids = Set(audible.map(\.id))
+      let limit = audible.map(\.length).max() ?? first.length
+      SectionName(name: L("音频处理"))
+      audioFade(L("渐入"), clips: audible, limit: limit, key: \.audioFadeInFrames)
+      audioFade(L("渐出"), clips: audible, limit: limit, key: \.audioFadeOutFrames)
+      let enabled = audible.allSatisfy { $0.denoise > 0 }
+      let mixed = !enabled && audible.contains { $0.denoise > 0 }
+      Toggle(mixed ? L("去噪 · 值不同") : L("去噪"), isOn: Binding(
+        get: { enabled },
+        set: { on in
+          e.editAudioEffects(ids) { $0.denoiseAmount = on ? ($0.denoise > 0 ? $0.denoise : 0.5) : nil }
+        }))
+      if enabled || mixed {
+        NumberRow(label: L("去噪强度"), value: first.denoise * 100, range: 0...100, unit: "%",
+                  mixed: audible.contains { $0.denoise != first.denoise }) { value in
+          e.editAudioEffects(ids) { $0.denoiseAmount = value > 0 ? value / 100 : nil }
+        }
+      }
+      if clips.count == 1 && first.asset.flatMap({ media[$0] })?.audio == true {
+        Button { e.startVocalSeparation(for: first.id) } label: {
+          Label(L("人声分离"), systemImage: "waveform")
+        }.buttonStyle(QuietButton())
+          .disabled(first.volume == 0 || e.vocalSplitProgress != nil)
+          .help(L("把片段声音分为人声和伴奏两条轨道。"))
+      }
+    }
+  }
+
+  private func audioFade(
+    _ title: String, clips: [Clip], limit: Int, key: WritableKeyPath<Clip, Int?>
+  ) -> some View {
+    let durations = clips.map { $0[keyPath: key] ?? 0 }
+    let frames = durations.first ?? 0
+    let maximum = max(limit, durations.max() ?? 0)
+    let ids = Set(clips.map(\.id))
+    return NumberRow(label: title, value: Double(frames) / Double(fps),
+                     range: 0...Double(maximum) / Double(fps), unit: L("秒"), precision: 2,
+                     mixed: durations.contains { $0 != frames }) { value in
+      let count = Int((value * Double(fps)).rounded())
+      e.editAudioEffects(ids) { $0[keyPath: key] = count > 0 ? count : nil }
+    }
+  }
+
   private func borderStyle(_ clip: Clip) -> Binding<CaptionBorder> {
     Binding(
       get: { (clip.visualBorder ?? VisualBorder()).style },
@@ -213,7 +262,7 @@ struct Inspector: View {
     }
     if !c.filters.isEmpty {
       Divider()
-      FilterStackRows(editor: e, clip: c)
+      FilterStackRows(editor: e, clips: [c])
     }
   }
 
@@ -423,7 +472,7 @@ struct Inspector: View {
     if let visual = c.audioVisualization { AudioVisualizationControls(editor: e, clip: c, visual: visual) }
     if let spec = c.editorial { EditorialControls(editor: e, clip: c, spec: spec).id(c.id) }
     if c.supportsMotion {
-      motionControls(c)
+      motionControls([c])
       Divider()
     }
     if let inset = c.pictureInset, c.kind == .video { PictureInsetControls(editor: e, clip: c, inset: inset) }
@@ -506,9 +555,10 @@ struct Inspector: View {
     if c.kind.isMedia && !still {
       mediaTiming([c])
       Text(L("素材入点  ") + tc(c.offset)).font(.caption.monospacedDigit()).foregroundStyle(UI.muted)
-      if e.p.asset(c.asset)?.audio == true {
+      if c.kind == .audio || e.p.asset(c.asset)?.audio == true {
         Divider()
         num(L("音量"), c, \.volume, 100, 0...300, "%")
+        audioEffects([c])
         if c.kind == .video { Button(L("分离音频"), action: e.detach).disabled(c.volume == 0) }
       }
     }
@@ -577,75 +627,130 @@ struct Inspector: View {
     }
   }
 
-  @ViewBuilder private func motionControls(_ c: Clip) -> some View {
-    Picker(
-      L("动画"),
-      selection: Binding(
-        get: { e.pathDrawingID == c.id ? .path : c.motion == .slide ? .none : c.motion },
-        set: { v in
-          if v == .path {
-            e.beginPathDrawing(for: c.id)
-            return
+  @ViewBuilder private func motionControls(_ clips: [Clip]) -> some View {
+    if let first = clips.first {
+      let ids = Set(clips.map(\.id))
+      let drawing = e.pathDrawingID.map(ids.contains) == true
+      let current = first.motion == .slide ? Motion.none : first.motion
+      let mixed = clips.contains { ($0.motion == .slide ? Motion.none : $0.motion) != current }
+      let canDraw = clips.contains { $0.length > 1 }
+      let motions: [Motion] = [.none, .shake, .audioPulse, .pushIn, .pullOut]
+        + (canDraw || current == .path ? [.path] : [])
+      let hasPlaceholder = mixed && !drawing
+      let offset = hasPlaceholder ? 1 : 0
+      let choices = (hasPlaceholder ? [L("值不同")] : []) + motions.map { LKey($0.rawValue) }
+      let index = hasPlaceholder ? 0 : (motions.firstIndex(of: drawing ? .path : current) ?? 0)
+      HStack {
+        Text(L("动画")).font(.system(size: 12)).foregroundStyle(UI.muted)
+        MenuField(title: L("动画"), choices: choices, selectedIndex: index) { choice in
+          guard motions.indices.contains(choice - offset) else { return }
+          let selected = motions[choice - offset]
+          if selected == .path, let anchor = clips.first(where: { $0.length > 1 }) {
+            e.beginPathDrawing(for: anchor.id)
+          } else if selected != .path {
+            e.setMotion(selected, for: ids)
           }
-          e.cancelPathDrawing()
-          e.edit(c.id) { clip in
-            if clip.motion == .slide { clip.slideFrames = clip.entranceFrames }
-            if v == .shake && clip.motion != .shake && clip.shakeFrequency == nil {
-              clip.shakeFrequency = 8
+        }.frame(height: 21)
+      }
+      if drawing {
+        Button(L("取消绘制"), action: e.cancelPathDrawing).buttonStyle(QuietButton())
+        if clips.count > 1 {
+          Text(L("路径将应用为相对移动，片段保留各自的起点。")).font(.caption).foregroundStyle(UI.muted)
+        }
+      } else if !mixed {
+        if current == .path {
+          HStack(spacing: 6) {
+            Button {
+              if let anchor = clips.first(where: { $0.length > 1 }) { e.beginPathDrawing(for: anchor.id) }
+            } label: {
+              Label(L("重画路径"), systemImage: "pencil")
+            }.buttonStyle(QuietButton()).disabled(!canDraw)
+            Button { e.previewMotion(clips) } label: {
+              Image(systemName: "play.fill")
+            }.buttonStyle(QuietButton()).help(L("试播路径")).accessibilityLabel(L("试播路径"))
+          }
+        }
+        if current == .audioPulse { audioMotionControls(clips, ids: ids) }
+        if current == .shake {
+          motionNumber(L("摇晃幅度"), values: clips.map { ($0.shakeAmplitude ?? 0.018) * 100 },
+                       range: 0...10, unit: "%", precision: 1) { value in
+            e.editMotion(ids) { $0.shakeAmplitude = value / 100 }
+          }
+          motionNumber(L("摇晃频率"), values: clips.map { $0.shakeFrequency ?? 4 * Double(fps) / Double($0.motionFrames) },
+                       range: 0.1...12, unit: "Hz", precision: 1) { value in
+            e.editMotion(ids) { $0.shakeFrequency = value }
+          }
+        }
+        if current.isZoom {
+          motionNumber(L("缩放倍率"), values: clips.map { $0.motionZoom ?? 1.22 },
+                       range: 1...3, unit: "×", precision: 2) { value in
+            e.editMotion(ids) { $0.motionZoom = value }
+          }
+        }
+        if current == .shake || current.isZoom {
+          let continuous = clips.allSatisfy { $0.motionContinuous == true }
+          let mixedMode = !continuous && clips.contains { $0.motionContinuous == true }
+          Toggle(mixedMode ? L("一直有效 · 值不同") : L("一直有效"), isOn: Binding(
+            get: { continuous }, set: { value in e.editMotion(ids) { $0.motionContinuous = value } }))
+          if current.isZoom || !continuous || clips.contains(where: { $0.shakeFrequency == nil }) {
+            motionNumber(continuous ? L("循环时长") : L("动画时长"),
+                         values: clips.map { Double($0.motionFrames) / Double(fps) },
+                         range: 1.0 / Double(fps)...10, unit: L("秒"), precision: 2) { value in
+              e.editMotion(ids) { $0.motionFrames = max(1, Int((value * Double(fps)).rounded())) }
             }
-            clip.motion = v
-            clip.motionPath = nil
           }
-        })
-    ) {
-      let motions: [Motion] = [.none, .shake, .pushIn, .pullOut]
-      ForEach(c.length > 1 || c.motion == .path ? motions + [.path] : motions, id: \.self) { motion in
-        Text(LKey(motion.rawValue)).tag(motion)
+        }
       }
     }
-    if e.pathDrawingID == c.id {
-      Button(L("取消绘制"), action: e.cancelPathDrawing)
-        .buttonStyle(QuietButton())
-    } else if c.motion == .path {
-      HStack(spacing: 6) {
-        Button { e.beginPathDrawing(for: c.id) } label: {
-          Label(L("重画路径"), systemImage: "pencil")
-        }.buttonStyle(QuietButton()).disabled(c.length <= 1)
-        Button { e.previewPath(c) } label: {
-          Image(systemName: "play.fill")
-        }.buttonStyle(QuietButton()).help(L("试播路径")).accessibilityLabel(L("试播路径"))
+  }
+
+  @ViewBuilder private func audioMotionControls(_ clips: [Clip], ids: Set<UUID>) -> some View {
+    let settings = clips.map { $0.audioMotion ?? AudioMotion() }
+    let current = settings.first?.source ?? .mix
+    let mixed = settings.contains { $0.source != current }
+    let media = e.p.mediaByID
+    let tracks = e.timelineLayout.lanes.map(\.track).filter { track in
+      track.kind.isMedia && track.clips.contains { clip in
+        clip.asset.flatMap { media[$0] }?.audio == true
       }
     }
-    if c.motion == .shake {
-      NumberRow(label: L("摇晃幅度"), value: (c.shakeAmplitude ?? 0.018) * 100,
-                range: 0...10, unit: "%", precision: 1) { value in
-        e.edit(c.id) { $0.shakeAmplitude = value / 100 }
-      }
-      NumberRow(label: L("摇晃频率"), value: c.shakeFrequency ?? 4 * Double(fps) / Double(c.motionFrames),
-                range: 0.1...12, unit: "Hz", precision: 1) { value in
-        e.edit(c.id) { $0.shakeFrequency = value }
+    let sources: [AudioMotionSource] = [.mix] + tracks.map { .track($0.id) }
+    let selected = sources.firstIndex(of: current)
+    let placeholder = mixed ? L("值不同") : selected == nil ? L("音轨不可用") : nil
+    let titles = (placeholder.map { [$0] } ?? []) + [L("全局混音")] + tracks.map(\.name)
+    let offset = placeholder == nil ? 0 : 1
+    HStack {
+      Text(L("音感来源")).font(.system(size: 12)).foregroundStyle(UI.muted)
+      MenuField(title: L("音感来源"), choices: titles, selectedIndex: offset == 0 ? selected ?? 0 : 0) { index in
+        guard sources.indices.contains(index - offset) else { return }
+        let source = sources[index - offset]
+        e.editMotion(ids) { clip in
+          var settings = clip.audioMotion ?? AudioMotion()
+          switch source {
+          case .mix: settings.trackID = nil
+          case .track(let id): settings.trackID = id
+          }
+          clip.audioMotion = settings
+        }
+      }.frame(height: 21)
+    }
+    motionNumber(L("音感幅度"), values: settings.map { $0.strength * 100 },
+                 range: 0...80, unit: "%", precision: 0) { value in
+      e.editMotion(ids) { clip in
+        var settings = clip.audioMotion ?? AudioMotion()
+        settings.strength = value / 100
+        clip.audioMotion = settings
       }
     }
-    if c.motion.isZoom {
-      NumberRow(label: L("缩放倍率"), value: c.motionZoom ?? 1.22, range: 1...3, unit: "×", precision: 2) {
-        value in e.edit(c.id) { $0.motionZoom = value }
-      }
-    }
-    if c.motion == .shake || c.motion.isZoom {
-      Toggle(
-        L("一直有效"),
-        isOn: Binding(
-          get: { c.motionContinuous == true },
-          set: { v in e.edit(c.id) { $0.motionContinuous = v } }))
-      if c.motion.isZoom || c.motionContinuous != true || c.shakeFrequency == nil {
-        NumberRow(
-          label: c.motionContinuous == true ? L("循环时长") : L("动画时长"),
-          value: Double(c.motionFrames) / 30,
-          range: 1.0 / 30...10, unit: L("秒"),
-          precision: 2
-        ) { v in e.edit(c.id) { $0.motionFrames = max(1, Int((v * 30).rounded())) } }
-      }
-    }
+  }
+
+  private func motionNumber(
+    _ label: String, values: [Double], range: ClosedRange<Double>, unit: String,
+    precision: Int, apply: @escaping (Double) -> Void
+  ) -> some View {
+    let first = values.first ?? range.lowerBound
+    return NumberRow(label: label, value: first, range: range, unit: unit, precision: precision,
+                     mixed: values.contains { $0 != first }, done: apply)
   }
 
   var body: some View {
@@ -654,6 +759,12 @@ struct Inspector: View {
       Divider()
       ScrollView {
         VStack(alignment: .leading, spacing: 10) {
+          if let fraction = e.vocalSplitProgress {
+            Text(L("正在分离人声")).font(.caption)
+            ProgressView(value: fraction).accessibilityLabel(L("正在分离人声"))
+            Button(L("取消人声分离"), action: e.cancelVocalSeparation).buttonStyle(QuietButton())
+            Divider()
+          }
           if let tool = e.regionTool {
             Label(tool.title, systemImage: tool.icon).font(.headline).foregroundStyle(UI.color(tool))
             Text(L("选择形状后，在画布上拖出范围。")).font(.caption).foregroundStyle(UI.muted)
@@ -665,7 +776,29 @@ struct Inspector: View {
               .font(.headline)
             if e.canGroup { Button(L("编组"), action: e.groupSelection) }
             if e.canUngroup { Button(L("取消编组"), action: e.ungroupSelection) }
-            mediaTiming(e.selectedClips)
+            let clips = e.selectedClips
+            let animated = clips.filter(\.supportsMotion)
+            if !animated.isEmpty {
+              Divider()
+              SectionName(name: L("动画 · \(animated.count) 个片段"))
+              motionControls(animated)
+              if !animated.allSatisfy({ $0.motion == .none && $0.entranceFrames == 0 }) {
+                Button(L("试播动画")) { e.previewMotion(animated) }.buttonStyle(QuietButton())
+              }
+            }
+            let footage = clips.filter { $0.kind == .video }
+            if !footage.isEmpty {
+              Divider()
+              Button { e.openTab(.filters) } label: {
+                Label(L("打开滤镜"), systemImage: "circle.lefthalf.filled")
+              }.buttonStyle(QuietButton())
+              if footage.contains(where: { !$0.filters.isEmpty }) {
+                FilterStackRows(editor: e, clips: footage)
+              }
+            }
+            Divider()
+            mediaTiming(clips)
+            audioEffects(clips)
             Button(L("在播放头分割"), action: e.split).help(L("在播放头分割所选片段"))
             Button(L("删除所选片段"), action: e.remove)
           } else if let current = e.clip, e.selectedIDs.count == 1 {

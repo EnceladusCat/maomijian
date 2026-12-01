@@ -77,6 +77,9 @@ extension Clip {
     if sharedAudio {
       volume = source.volume
       pitchSemitones = source.pitchSemitones
+      audioFadeInFrames = source.audioFadeInFrames
+      audioFadeOutFrames = source.audioFadeOutFrames
+      denoiseAmount = source.denoiseAmount
     }
     guard kind != .audio && source.kind != .audio else { return }
     let originalInset = kind == .video && source.pictureInset != nil
@@ -116,6 +119,7 @@ extension Clip {
       shakeAmplitude = source.shakeAmplitude
       shakeFrequency = source.shakeFrequency
       motionZoom = source.motionZoom
+      audioMotion = source.audioMotion
       motionPath = source.motionPath
       slideFrames = source.slideFrames
     }

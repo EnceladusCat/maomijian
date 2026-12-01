@@ -14,11 +14,13 @@ struct MediaHandles: View {
   @State private var yGuide: CanvasMove.Guide?
   private let coordinate = CoordinateSpace.named("canvas")
 
+  private var audioLevel: Double { editor.audioMotionLevel(for: clip, at: frame) }
+
   var body: some View {
     let edit = draft ?? clip
     let geometry = VisualGeometry(clip: edit, canvas: canvas, aspect: aspect)
     let box = geometry.visible
-    let placement = edit.placement(at: frame, canvas: canvas, geometry: geometry)
+    let placement = edit.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)
     let pivot = placement.center
     let scale = placement.scale
     let degrees = edit.angle
@@ -44,7 +46,7 @@ struct MediaHandles: View {
             .onChanged { value in
               if move == nil {
                 let item = CanvasObject(clip: clip, frame: frame, canvas: canvas,
-                                        mediaSize: CGSize(width: aspect, height: 1), style: nil)
+                                        mediaSize: CGSize(width: aspect, height: 1), style: nil, audioLevel: audioLevel)
                 move = CanvasMove(item: item, canvas: canvas, neighbors: editor.canvasObjects(at: frame, size: canvas))
               }
               guard let result = move?.translated(by: value.translation) else { return }
@@ -114,11 +116,12 @@ struct MediaHandles: View {
   }
   private func resized(index: Int, translation: CGSize) -> Clip {
     if cropping { return resizedCrop(index: index, translation: translation) }
-    return clip.resizedFromCorner(index, by: translation, canvas: canvas, aspect: aspect, frame: frame)
+    return clip.resizedFromCorner(index, by: translation, canvas: canvas, aspect: aspect, frame: frame,
+                                  audioLevel: audioLevel)
   }
   private func resizedCrop(index: Int, translation: CGSize) -> Clip {
     let geometry = VisualGeometry(clip: clip, canvas: canvas, aspect: aspect)
-    let scaleAtFrame = clip.placement(at: frame, canvas: canvas, geometry: geometry).scale
+    let scaleAtFrame = clip.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel).scale
     let move = rotate(CGPoint(x: translation.width, y: translation.height), degrees: -clip.angle)
     let dx = move.x / (geometry.full.width * scaleAtFrame)
     let dy = move.y / (geometry.full.height * scaleAtFrame)

@@ -10,7 +10,9 @@ struct CanvasObject {
     return path.copy(using: &transform)?.boundingBoxOfPath ?? .zero
   }
 
-  init(clip: Clip, frame: Int, canvas: CGSize, mediaSize: CGSize?, style: CaptionStyle?) {
+  init(
+    clip: Clip, frame: Int, canvas: CGSize, mediaSize: CGSize?, style: CaptionStyle?, audioLevel: Double = 0
+  ) {
     self.clip = clip
     if clip.kind.isRegion {
       let box = clip.shape.fit(clip.region, in: canvas).applying(
@@ -22,7 +24,7 @@ struct CanvasObject {
     }
     let layout = clip.kind == .video ? VisualGeometry(clip: clip, canvas: canvas,
       aspect: mediaSize.map { $0.width / $0.height } ?? canvas.width / canvas.height) : nil
-    let placement = clip.placement(at: frame, canvas: canvas, geometry: layout)
+    let placement = clip.placement(at: frame, canvas: canvas, geometry: layout, audioLevel: audioLevel)
     if let layout {
       path = (clip.pictureInset?.shape ?? .rectangle).path(layout.visible)
     } else {
@@ -42,6 +44,12 @@ struct CanvasObject {
 }
 
 extension Editor {
+  func audioMotionLevel(for clip: Clip, at frame: Int) -> Double {
+    guard clip.motion == .audioPulse, let slice = previewComposition?.instruction(at: frame) as? Slice
+    else { return 0 }
+    return slice.painter.audioMotionLevel(for: clip, at: frame)
+  }
+
   func canvasObjects(at frame: Int, size: CGSize) -> [CanvasObject] {
     guard !p.clips.isEmpty else { return [] }
     let active = (!busy ? (previewComposition?.instruction(at: frame) as? Slice)?.clips : nil) ?? p.clips
@@ -67,7 +75,7 @@ extension Editor {
     }
     return ordered.map { clip in
       CanvasObject(clip: clip, frame: frame, canvas: size, mediaSize: clip.asset.flatMap { mediaSizes[$0] },
-                   style: p.captionStyle)
+                   style: p.captionStyle, audioLevel: audioMotionLevel(for: clip, at: frame))
     }
   }
 }

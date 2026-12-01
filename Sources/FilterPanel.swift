@@ -12,6 +12,14 @@ struct FilterPanel: View {
         if clips.isEmpty {
           Text(L("在时间线上选择图片或视频。")).foregroundStyle(UI.muted).font(.caption)
         }
+        if !clips.isEmpty && editor.selectedIDs.count > 1 {
+          Text(L("应用到 \(clips.count) 个图片或视频片段")).foregroundStyle(UI.muted).font(.caption)
+        }
+        if clips.contains(where: { !$0.filters.isEmpty }) {
+          FilterStackRows(editor: editor, clips: clips)
+          Button(L("清空滤镜")) { editor.editSelectedFilters { $0.removeAll() } }
+          Divider()
+        }
         ForEach(FootageFilter.allCases.filter { $0 != .none }, id: \.self) { filter in
           Button {
             editor.addFilter(filter)
@@ -27,13 +35,6 @@ struct FilterPanel: View {
               .contentShape(Rectangle())
           }.buttonStyle(.plain).disabled(clips.isEmpty).help(L("添加滤镜"))
         }
-        if let clip = clips.first, clips.count == 1, !clip.filters.isEmpty {
-          Divider()
-          FilterStackRows(editor: editor, clip: clip)
-        }
-        if clips.contains(where: { !$0.filters.isEmpty }) {
-          Button(L("清空滤镜")) { editor.editSelectedFilters { $0.removeAll() } }
-        }
       }.padding(12)
     }
   }
@@ -41,73 +42,92 @@ struct FilterPanel: View {
 
 struct FilterStackRows: View {
   let editor: Editor
-  let clip: Clip
+  let clips: [Clip]
 
   var body: some View {
-    let filters = clip.filters
+    let selection = FilterSelection(clips)
     SectionName(name: L("滤镜堆叠"))
-    ForEach(Array(filters.enumerated()), id: \.offset) { index, filter in
-      VStack(spacing: 4) {
-        HStack(spacing: 5) {
-          Text(LKey(filter.look.rawValue)).font(.caption.weight(.medium))
-            .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
-          Spacer(minLength: 0)
-          Tool(symbol: "chevron.up", label: L("上移滤镜 \(index + 1)"), size: 20) { move(index, by: -1) }
-            .disabled(index == 0)
-          Tool(symbol: "chevron.down", label: L("下移滤镜 \(index + 1)"), size: 20) { move(index, by: 1) }
-            .disabled(index == filters.count - 1)
-          Tool(symbol: "xmark", label: L("移除滤镜 \(index + 1)"), size: 20) {
-            edit(index) { $0.remove(at: index) }
-          }
-        }
-        if filter.look == .backgroundKey {
-          backgroundColorControls(filter, index: index)
-          NumberRow(label: L("敏感度"), value: filter.sensitivity * 100, range: 0...100, unit: "%") { value in
-            edit(index) { $0[index].keySensitivity = value / 100 }
-          }.help(L("提高敏感度会去除更多相近颜色。"))
-          Toggle(L("仅去除外围"), isOn: Binding(get: { filter.outsideOnly }, set: { outsideOnly in
-            edit(index) { $0[index].keyOutsideOnly = outsideOnly ? nil : false }
-          }))
-          .font(.caption)
-          .help(L("去除与素材边缘相连的同色区域，保留闭合外框内的颜色。"))
-        } else {
-          NumberRow(label: L("强度"), value: filter.amount * 100, range: 0...100, unit: "%") { value in
-            edit(index) { $0[index].amount = value / 100 }
-          }
-        }
-        DisclosureGroup(L("缓入缓出")) {
-          VStack(spacing: 6) {
-            duration(L("缓入时长"), frames: filter.entryFrames) { value in
-              edit(index) { $0[index].fadeInFrames = value }
+    ForEach(Array(selection.slots.enumerated()), id: \.element) { index, slot in
+      if let filters = selection.values[slot], let filter = filters.first {
+        VStack(spacing: 4) {
+          header(slot, index: index, count: filters.count, selection: selection)
+          if filter.look == .backgroundKey {
+            backgroundColorControls(filters, slot: slot, color: filter.keyColor)
+            NumberRow(label: L("敏感度"), value: filter.sensitivity * 100, range: 0...100, unit: "%",
+                      mixed: filters.contains { $0.sensitivity != filter.sensitivity }) { value in
+              edit(slot) { $0[$1].keySensitivity = value / 100 }
+            }.help(L("提高敏感度会去除更多相近颜色。"))
+            let mixed = filters.contains { $0.outsideOnly != filter.outsideOnly }
+            Toggle(mixed ? L("仅去除外围 · 值不同") : L("仅去除外围"), isOn: Binding(
+              get: { !mixed && filter.outsideOnly },
+              set: { value in edit(slot) { $0[$1].keyOutsideOnly = value ? nil : false } }))
+              .font(.caption)
+              .help(L("去除与素材边缘相连的同色区域，保留闭合外框内的颜色。"))
+          } else {
+            NumberRow(label: L("强度"), value: filter.amount * 100, range: 0...100, unit: "%",
+                      mixed: filters.contains { $0.amount != filter.amount }) { value in
+              edit(slot) { $0[$1].amount = value / 100 }
             }
-            duration(L("缓出时长"), frames: filter.exitFrames) { value in
-              edit(index) { $0[index].fadeOutFrames = value }
-            }
-          }.padding(.top, 6)
-        }.disclosureGroupStyle(SettingsDisclosureStyle()).font(.caption)
-      }.padding(7).background(UI.well, in: RoundedRectangle(cornerRadius: 5))
+          }
+          DisclosureGroup(L("缓入缓出")) {
+            VStack(spacing: 6) {
+              duration(L("缓入时长"), frames: filters.map(\.entryFrames)) { value in
+                edit(slot) { $0[$1].fadeInFrames = value }
+              }
+              duration(L("缓出时长"), frames: filters.map(\.exitFrames)) { value in
+                edit(slot) { $0[$1].fadeOutFrames = value }
+              }
+            }.padding(.top, 6)
+          }.disclosureGroupStyle(SettingsDisclosureStyle()).font(.caption)
+        }.padding(7).background(UI.well, in: RoundedRectangle(cornerRadius: 5))
+      }
     }
   }
 
-  @ViewBuilder private func backgroundColorControls(_ filter: ClipFilter, index: Int) -> some View {
-    Button {
-      editor.beginBackgroundColorPick(clipID: clip.id, filterIndex: index)
-    } label: {
-      Label(L("吸管取色"), systemImage: "eyedropper")
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }.buttonStyle(QuietButton())
-      .help(L("在预览中点击要去除的颜色。"))
-    if let color = filter.keyColor {
-      let hex = BackgroundKey.hex(color)
+  private func header(_ slot: FilterSlot, index: Int, count: Int, selection: FilterSelection) -> some View {
+    let name = LKey(slot.look.rawValue)
+    return HStack(spacing: 5) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(slot.occurrence == 0 ? name : "\(name) · \(slot.occurrence + 1)").font(.caption.weight(.medium))
+          .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+        if count < clips.count {
+          Text(L("已应用 \(count) / \(clips.count)")).font(.caption2).foregroundStyle(UI.muted)
+        }
+      }
+      Spacer(minLength: 0)
+      if selection.canReorder {
+        Tool(symbol: "chevron.up", label: L("上移滤镜 \(index + 1)"), size: 20) { move(slot, by: -1) }
+          .disabled(index == 0)
+        Tool(symbol: "chevron.down", label: L("下移滤镜 \(index + 1)"), size: 20) { move(slot, by: 1) }
+          .disabled(index == selection.slots.count - 1)
+      }
+      Tool(symbol: "xmark", label: L("移除滤镜 \(index + 1)"), size: 20) {
+        edit(slot) { $0.remove(at: $1) }
+      }
+    }
+  }
+
+  @ViewBuilder private func backgroundColorControls(_ filters: [ClipFilter], slot: FilterSlot, color: UInt32?) -> some View {
+    if let clip = clips.first, editor.selectedIDs == [clip.id], let index = slot.index(in: clip.filters) {
+      Button {
+        editor.beginBackgroundColorPick(clipID: clip.id, filterIndex: index)
+      } label: {
+        Label(L("吸管取色"), systemImage: "eyedropper").frame(maxWidth: .infinity, alignment: .leading)
+      }.buttonStyle(QuietButton()).help(L("在预览中点击要去除的颜色。"))
+    } else {
+      ProjectColorPicker(title: L("抠色"), hex: BackgroundKey.hex(color ?? 0x00FF00)) { hex in
+        guard let value = UInt32(hex.dropFirst(), radix: 16) else { return }
+        edit(slot) { $0[$1].keyColor = value }
+      }.font(.caption)
+    }
+    let mixed = filters.contains { $0.keyColor != color }
+    if mixed || color != nil {
       HStack(spacing: 5) {
-        RoundedRectangle(cornerRadius: 3).fill(Color(cgColor: ink(hex)))
-          .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(UI.muted.opacity(0.5)))
-          .frame(width: 14, height: 14)
-          .accessibilityHidden(true)
-        Text(hex).monospaced().foregroundStyle(UI.muted).lineLimit(1)
+        Text(mixed ? L("值不同") : color.map(BackgroundKey.hex) ?? "")
+          .monospaced().foregroundStyle(UI.muted).lineLimit(1)
         Spacer(minLength: 0)
         Tool(symbol: "arrow.counterclockwise", label: L("恢复自动取色"), size: 20) {
-          edit(index) { $0[index].keyColor = nil }
+          edit(slot) { $0[$1].keyColor = nil }
         }
       }.font(.caption)
     } else {
@@ -115,22 +135,23 @@ struct FilterStackRows: View {
     }
   }
 
-  private func edit(_ index: Int, _ body: (inout [ClipFilter]) -> Void) {
-    editor.edit(clip.id) {
-      var filters = $0.filters
-      guard filters.indices.contains(index) else { return }
-      body(&filters)
-      if filters != $0.filters { $0.filters = filters }
+  private func edit(_ slot: FilterSlot, _ body: (inout [ClipFilter], Int) -> Void) {
+    editor.editFilterStacks(Set(clips.map(\.id))) { filters in
+      guard let index = slot.index(in: filters) else { return }
+      body(&filters, index)
     }
   }
-  private func move(_ index: Int, by delta: Int) {
-    edit(index) { filters in
+  private func move(_ slot: FilterSlot, by delta: Int) {
+    edit(slot) { filters, index in
       if filters.indices.contains(index + delta) { filters.swapAt(index, index + delta) }
     }
   }
-  private func duration(_ label: String, frames: Int, apply: @escaping (Int) -> Void) -> some View {
-    NumberRow(label: label, value: Double(frames) / Double(fps),
-              range: 0...Double(max(clip.length, frames)) / Double(fps), unit: L("秒"), precision: 2) {
+  private func duration(_ label: String, frames: [Int], apply: @escaping (Int) -> Void) -> some View {
+    let first = frames.first ?? 0
+    let limit = max(clips.map(\.length).max() ?? 1, frames.max() ?? 0)
+    return NumberRow(label: label, value: Double(first) / Double(fps),
+                     range: 0...Double(limit) / Double(fps), unit: L("秒"), precision: 2,
+                     mixed: frames.contains { $0 != first }) {
       apply(Int(($0 * Double(fps)).rounded()))
     }
   }

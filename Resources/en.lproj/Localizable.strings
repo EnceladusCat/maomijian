@@ -262,11 +262,17 @@
 "添加滤镜" = "Add Filter";
 "清空滤镜" = "Clear Filters";
 "滤镜堆叠" = "Filter Stack";
+"应用到 {0} 个图片或视频片段" = "{0} image or video clips selected";
+"已应用 {0} / {1}" = "On {0} of {1}";
+"打开滤镜" = "Open Filters";
+"抠色" = "Key Color";
+"仅去除外围 · 值不同" = "Edges Only (Mixed)";
+"值不同" = "Mixed";
 "上移滤镜 {0}" = "Move Filter {0} Up";
 "下移滤镜 {0}" = "Move Filter {0} Down";
 "移除滤镜 {0}" = "Remove Filter {0}";
 "强度" = "Intensity";
-"混合" = "Blend";
+"混合" = "Mixed";
 "选区形状" = "Region Shape";
 "播放倍速" = "Playback Speed";
 "音高" = "Pitch";
@@ -326,6 +332,10 @@
 "3D 样式" = "3D Style";
 "动画" = "Animation";
 "一直有效" = "Keep Active";
+"一直有效 · 值不同" = "Keep Active (Mixed)";
+"动画 · {0} 个片段" = "Animation · {0} clips";
+"试播动画" = "Preview Animation";
+"路径将应用为相对移动，片段保留各自的起点。" = "The path moves each clip relative to its original position.";
 "循环时长" = "Loop Duration";
 "动画时长" = "Animation Duration";
 "属性" = "Properties";
@@ -962,3 +972,33 @@
 "仅去除外围" = "Remove Exterior Only";
 "去除与素材边缘相连的同色区域，保留闭合外框内的颜色。" = "Remove matching colors connected to the media edges and keep matching colors inside a closed outline.";
 "无法读取拖入的文件。" = "Could not read the dropped files.";
+
+"音感" = "Audio Pulse";
+"音感来源" = "Audio Pulse Source";
+"音感幅度" = "Pulse Amount";
+"音轨不可用" = "Track Unavailable";
+"全局混音" = "Full Mix";
+
+"音频处理" = "Audio Effects";
+"渐入" = "Fade In";
+"渐出" = "Fade Out";
+"去噪" = "Noise Reduction";
+"去噪 · 值不同" = "Noise Reduction · Mixed";
+"去噪强度" = "Noise Reduction Amount";
+"无法读取处理后的音轨。" = "Could not read the processed audio track.";
+"无法找到本地去噪工具。" = "Could not find the local noise reduction tool.";
+"音频去噪失败。" = "Audio noise reduction failed.";
+
+"人声" = "Vocals";
+"伴奏" = "Accompaniment";
+"人声分离" = "Separate Vocals";
+"把片段声音分为人声和伴奏两条轨道。" = "Split the clip audio into vocals and accompaniment.";
+"正在分离人声" = "Separating vocals";
+"取消人声分离" = "Cancel Vocal Separation";
+"缺少本地人声分离模型。" = "The local vocal separation model is missing.";
+"无法完成人声分离。" = "Could not complete vocal separation.";
+"分离音轨与原片段时长不一致。" = "The separated audio length differs from the original clip.";
+"片段没有可分离的声音。" = "The clip has no audio to separate.";
+"无法读取片段声音。" = "Could not read the clip audio.";
+"片段已更改，请重新分离人声。" = "The clip changed. Run vocal separation again.";
+"已添加人声和伴奏轨道。" = "Added vocal and accompaniment tracks.";
