@@ -1002,3 +1002,5 @@
 "无法读取片段声音。" = "Could not read the clip audio.";
 "片段已更改，请重新分离人声。" = "The clip changed. Run vocal separation again.";
 "已添加人声和伴奏轨道。" = "Added vocal and accompaniment tracks.";
+"首次使用需要下载模型。请检查网络后重试。" = "The first use requires a model download. Check your connection and try again.";
+"模型下载不完整或校验失败，请重试。" = "The model download was incomplete or failed verification. Please try again.";

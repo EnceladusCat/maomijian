@@ -61,7 +61,8 @@ final class ImageEnhancement: ObservableObject {
       do {
         let output = try await Self.enhance(URL(fileURLWithPath: media.path)) { value in
           await MainActor.run {
-            guard let self, self.job?.isCancelled == false, self.progress != value else { return }
+            guard let self, self.job?.isCancelled == false,
+              let current = self.progress, value > current else { return }
             self.progress = value
           }
         }
@@ -85,16 +86,14 @@ final class ImageEnhancement: ObservableObject {
 
   static func enhance(
     _ url: URL, resources: URL? = Bundle.main.resourceURL, scratch: MediaScratch = .shared,
-    report: (Double) async -> Void
+    report: @escaping (Double) async -> Void
   ) async throws -> Output {
     let files = FileManager.default
     guard let resources else { throw unavailable }
     let python = resources.appendingPathComponent("Audio8/python/bin/python3")
     let worker = resources.appendingPathComponent("RealPLKSR")
-    let model = worker.appendingPathComponent("model_x4.onnx")
     let script = worker.appendingPathComponent("upscale.py")
-    guard files.isExecutableFile(atPath: python.path), files.fileExists(atPath: model.path),
-      files.fileExists(atPath: script.path) else { throw unavailable }
+    guard files.isExecutableFile(atPath: python.path), files.fileExists(atPath: script.path) else { throw unavailable }
     guard let source = StillImages.dimensions(url) else {
       throw EditError.message(L("无法读取图片「\(url.lastPathComponent)」。"))
     }
@@ -108,6 +107,8 @@ final class ImageEnhancement: ObservableObject {
     guard width > Int(source.width) || height > Int(source.height) else {
       throw EditError.message(L("原图已经达到高清化上限（长边 8192 像素或 4800 万像素）。"))
     }
+    let modelFolder = try await InferenceModels.image.prepare(in: resources) { await report($0 * 0.3) }
+    let model = modelFolder.appendingPathComponent("model_x4.onnx")
     let limit = max(1, (max(width, height) + 3) / 4)
     guard let image = StillImages.image(url, limit: limit), let context = bitmap(image.width, image.height) else {
       throw EditError.message(L("无法读取图片「\(url.lastPathComponent)」。"))
@@ -126,7 +127,7 @@ final class ImageEnhancement: ObservableObject {
       String(width), String(height),
     ], scratch: scratch, label: "RealPLKSR") {
       if let text = try? String(contentsOf: tiles.url, encoding: .utf8), let fraction = Double(text),
-        (0...1).contains(fraction) { await report(fraction * 0.95) }
+        (0...1).contains(fraction) { await report(0.3 + fraction * 0.65) }
     }
     guard status == 0, StillImages.dimensions(output.url) == CGSize(width: width, height: height) else {
       throw EditError.message(L("RealPLKSR 高清化失败。请尝试重新导入图片。"))

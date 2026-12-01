@@ -20,10 +20,10 @@ enum VocalSeparation {
     let python = resources.appendingPathComponent("Audio8/python/bin/python3")
     let script = root.appendingPathComponent("separate.py")
     let files = FileManager.default
-    guard files.isExecutableFile(atPath: python.path),
-      ["separate.py", "vocals.fp16.onnx", "accompaniment.fp16.onnx"].allSatisfy({
-        files.isReadableFile(atPath: root.appendingPathComponent($0).path)
-      }) else { throw EditError.message(L("缺少本地人声分离模型。")) }
+    guard files.isExecutableFile(atPath: python.path), files.isReadableFile(atPath: script.path) else {
+      throw EditError.message(L("缺少本地人声分离模型。"))
+    }
+    let models = try await InferenceModels.vocals.prepare(in: resources) { await progress(0.3 * $0) }
     let input = try scratch.make(.caf)
     let report = try scratch.make(.log)
     let vocals = try scratch.make(.caf)
@@ -33,16 +33,16 @@ enum VocalSeparation {
       .appendingPathComponent(bundle.bundleIdentifier ?? "local.framecut.editor")
       .appendingPathComponent("VocalStems")
     try await prepareAudio(source: source, media: media, input: input.url, scratch: scratch)
-    await progress(0.1)
+    await progress(0.4)
     var last = 0
     let result = try await LocalInference.run(python, arguments: [
-      "-IB", script.path, input.url.path, vocals.url.path, accompaniment.url.path, root.path, report.url.path,
+      "-IB", script.path, input.url.path, vocals.url.path, accompaniment.url.path, models.path, report.url.path,
     ], scratch: scratch, label: "Spleeter") {
       guard let value = try? String(contentsOf: report.url, encoding: .ascii) else { return }
       let counts = value.split(separator: "/").compactMap { Int($0) }
       guard counts.count == 2, counts[1] > 0, counts[0] > last, counts[0] <= counts[1] else { return }
       last = counts[0]
-      await progress(0.1 + 0.9 * Double(last) / Double(counts[1]))
+      await progress(0.4 + 0.6 * Double(last) / Double(counts[1]))
     }
     guard result == 0 else { throw EditError.message(L("无法完成人声分离。")) }
 

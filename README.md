@@ -24,6 +24,8 @@ MaoMiJian is a macOS video editor for screen recordings. Choose **毛咪剪 → 
 
 [GitHub Releases](https://github.com/EnceladusCat/maomijian/releases)
 
+轻量版首次使用图片高清化或人声分离时会自动下载对应模型，后续可离线运行。完整包已内置这两组模型。
+
 旧版 .framecut 工程可以用毛咪剪打开。仓库的「示例」目录提供了一个可直接打开的工程及其演示素材。工程仍需访问其引用的音视频文件。
 
 [使用说明](使用说明.md) · [示例工程](示例)
@@ -38,6 +40,8 @@ open "毛咪剪.app"
 ```
 
 构建脚本使用当前 Mac 的架构。Apple 芯片版构建时会联网打包 Python、ONNX Runtime、Audio8 推理组件和 RealPLKSR 权重。运行像素与时间线检查的命令见[使用说明](使用说明.md#从源码构建)。
+
+Apple 芯片版可运行 `bash Scripts/package-compact.sh "$PWD/毛咪剪.app" "$PWD/dist"` 生成轻量版 ZIP 和对应的 FFmpeg 源码 ZIP。发布轻量版时同时提供源码 ZIP。
 
 ## 许可证
 

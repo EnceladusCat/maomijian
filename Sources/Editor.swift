@@ -1420,7 +1420,9 @@ final class Editor: ObservableObject {
     vocalSplitJob = Task { @MainActor [weak self] in
       let worker = Task.detached(priority: .userInitiated) { [weak self] in
         try await VocalSeparation.run(source: source, media: media) { [weak self] progress in
-          if self?.generation == snapshot { self?.vocalSplitProgress = progress }
+          guard let self, self.generation == snapshot, self.vocalSplitJob?.isCancelled == false,
+            let current = self.vocalSplitProgress, progress > current else { return }
+          self.vocalSplitProgress = progress
         }
       }
       defer {
