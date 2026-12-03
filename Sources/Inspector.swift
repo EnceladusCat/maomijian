@@ -90,7 +90,7 @@ private struct NumericControl: NSViewRepresentable {
     }
   }
 }
-private struct Writing: View {
+struct Writing: View {
   let value: String
   var title = L("正文")
   let apply: (String) -> Void
@@ -157,6 +157,29 @@ struct Inspector: View {
       let ids = Set(audible.map(\.id))
       let limit = audible.map(\.length).max() ?? first.length
       SectionName(name: L("音频处理"))
+      let loopable = audible.filter { $0.kind == .audio }
+      if !loopable.isEmpty {
+        let allLooping = loopable.allSatisfy { $0.audioLoop != nil }
+        let mixedLoops = !allLooping && loopable.contains { $0.audioLoop != nil }
+        let loopIDs = Set(loopable.map(\.id))
+        Toggle(mixedLoops ? L("循环 · 值不同") : L("循环"), isOn: Binding(
+          get: { allLooping },
+          set: { enabled in e.editAudioEffects(loopIDs) { $0.setAudioLoop(enabled) } }
+        )).help(L("重复当前音频范围。拖长右边缘或修改持续时间即可延展。"))
+        let looping = loopable.filter { $0.audioLoop != nil }
+        if let firstLoop = looping.first {
+          let limit = looping.compactMap { clip in
+            clip.audioLoop.map { $0.span / (2 * clip.effectiveRate * Double(fps)) }
+          }.min() ?? 0
+          let value = firstLoop.loopCrossfadeSeconds
+          let range = 0...max(value, limit)
+          let ids = Set(looping.map(\.id))
+          NumberRow(label: L("循环交叉淡化"), value: value, range: range, unit: L("秒"), precision: 3,
+                    mixed: looping.contains { $0.loopCrossfadeSeconds != value }) { seconds in
+            e.editAudioEffects(ids) { $0.setLoopCrossfade(seconds: min(seconds, limit)) }
+          }.help(L("让一遍的结尾与下一遍的开头重叠。设为 0 可关闭。"))
+        }
+      }
       audioFade(L("渐入"), clips: audible, limit: limit, key: \.audioFadeInFrames)
       audioFade(L("渐出"), clips: audible, limit: limit, key: \.audioFadeOutFrames)
       let enabled = audible.allSatisfy { $0.denoise > 0 }
@@ -259,10 +282,6 @@ struct Inspector: View {
       }
       colorControl(L("边框颜色"), border.color) { color in e.edit(c.id) { $0.visualBorder?.color = color }
       }
-    }
-    if !c.filters.isEmpty {
-      Divider()
-      FilterStackRows(editor: e, clips: [c])
     }
   }
 
@@ -566,6 +585,11 @@ struct Inspector: View {
       Divider()
       visualProperties(c)
     }
+    if c.kind.supportsFilters && (c.kind == .editorial || !c.filters.isEmpty) {
+      Divider()
+      if c.kind == .editorial { openFilters }
+      if !c.filters.isEmpty { FilterStackRows(editor: e, clips: [c]) }
+    }
     if c.kind == .timer {
       Divider()
       timerProperties(c)
@@ -601,7 +625,8 @@ struct Inspector: View {
       num(L("不透明度"), c, \.opacity, 100, 0...100, "%")
       if c.kind == .caption {
         Button(L("全局字幕样式")) { e.openTab(.captions) }
-      } else if c.kind != .chart && c.kind != .audioVisual {
+      } else if c.kind != .chart && c.kind != .audioVisual && c.editorial?.style.isAnimatedPattern != true
+        && c.editorial?.style != .scrollingText {
         colorControl(L("颜色"), c.color) { hex in e.edit(c.id) { $0.color = hex } }
       }
       if c.kind.supportsRelief {
@@ -634,7 +659,7 @@ struct Inspector: View {
       let current = first.motion == .slide ? Motion.none : first.motion
       let mixed = clips.contains { ($0.motion == .slide ? Motion.none : $0.motion) != current }
       let canDraw = clips.contains { $0.length > 1 }
-      let motions: [Motion] = [.none, .shake, .audioPulse, .pushIn, .pullOut]
+      let motions: [Motion] = [.none, .shake, .bounce, .audioPulse, .pushIn, .pullOut, .linearMove]
         + (canDraw || current == .path ? [.path] : [])
       let hasPlaceholder = mixed && !drawing
       let offset = hasPlaceholder ? 1 : 0
@@ -671,6 +696,27 @@ struct Inspector: View {
           }
         }
         if current == .audioPulse { audioMotionControls(clips, ids: ids) }
+        if current == .linearMove {
+          let range = LinearMotion.distanceRange
+          let percent = (range.lowerBound * 100)...(range.upperBound * 100)
+          motionNumber(L("水平位移"), values: clips.map { ($0.linearMotion ?? LinearMotion()).x * 100 },
+                       range: percent, unit: "%", precision: 1) { value in
+            e.editMotion(ids) { clip in
+              var move = clip.linearMotion ?? LinearMotion()
+              move.x = value / 100
+              clip.linearMotion = move
+            }
+          }
+          motionNumber(L("垂直位移"), values: clips.map { ($0.linearMotion ?? LinearMotion()).y * 100 },
+                       range: percent, unit: "%", precision: 1) { value in
+            e.editMotion(ids) { clip in
+              var move = clip.linearMotion ?? LinearMotion()
+              move.y = value / 100
+              clip.linearMotion = move
+            }
+          }
+          if clips.count == 1 { Button(L("试播动画")) { e.previewMotion(clips) }.buttonStyle(QuietButton()) }
+        }
         if current == .shake {
           motionNumber(L("摇晃幅度"), values: clips.map { ($0.shakeAmplitude ?? 0.018) * 100 },
                        range: 0...10, unit: "%", precision: 1) { value in
@@ -687,16 +733,31 @@ struct Inspector: View {
             e.editMotion(ids) { $0.motionZoom = value }
           }
         }
-        if current == .shake || current.isZoom {
+        if current == .bounce {
+          motionNumber(L("弹跳幅度"), values: clips.map { $0.bounceAmount * 100 },
+                       range: 0...100, unit: "%", precision: 0) { value in
+            e.editMotion(ids) { $0.bounceStrength = value / 100 }
+          }
+          let stretches = clips.allSatisfy(\.stretchesBounceWidth)
+          let mixedWidth = !stretches && clips.contains(where: \.stretchesBounceWidth)
+          Toggle(mixedWidth ? L("水平拉伸 · 值不同") : L("水平拉伸"), isOn: Binding(
+            get: { stretches }, set: { value in e.editMotion(ids) { $0.bounceHorizontalStretch = value } }
+          ))
+          if clips.count == 1 {
+            Button(L("试播动画")) { e.previewMotion(clips) }.buttonStyle(QuietButton())
+          }
+        }
+        if current == .shake || current == .bounce || current.isZoom {
           let continuous = clips.allSatisfy { $0.motionContinuous == true }
           let mixedMode = !continuous && clips.contains { $0.motionContinuous == true }
           Toggle(mixedMode ? L("一直有效 · 值不同") : L("一直有效"), isOn: Binding(
             get: { continuous }, set: { value in e.editMotion(ids) { $0.motionContinuous = value } }))
-          if current.isZoom || !continuous || clips.contains(where: { $0.shakeFrequency == nil }) {
+          if current != .shake || !continuous || clips.contains(where: { $0.shakeFrequency == nil }) {
+            let minimumFrames = current == .bounce ? 4 : 1
             motionNumber(continuous ? L("循环时长") : L("动画时长"),
-                         values: clips.map { Double($0.motionFrames) / Double(fps) },
-                         range: 1.0 / Double(fps)...10, unit: L("秒"), precision: 2) { value in
-              e.editMotion(ids) { $0.motionFrames = max(1, Int((value * Double(fps)).rounded())) }
+                         values: clips.map { Double(max(minimumFrames, $0.motionFrames)) / Double(fps) },
+                         range: Double(minimumFrames) / Double(fps)...10, unit: L("秒"), precision: 2) { value in
+              e.editMotion(ids) { $0.motionFrames = max(minimumFrames, Int((value * Double(fps)).rounded())) }
             }
           }
         }
@@ -753,6 +814,12 @@ struct Inspector: View {
                      mixed: values.contains { $0 != first }, done: apply)
   }
 
+  private var openFilters: some View {
+    Button { e.openTab(.filters) } label: {
+      Label(L("打开滤镜"), systemImage: "circle.lefthalf.filled")
+    }.buttonStyle(QuietButton())
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       Text(L("属性")).font(.headline).padding(.horizontal, 14).frame(height: 40)
@@ -786,14 +853,12 @@ struct Inspector: View {
                 Button(L("试播动画")) { e.previewMotion(animated) }.buttonStyle(QuietButton())
               }
             }
-            let footage = clips.filter { $0.kind == .video }
-            if !footage.isEmpty {
+            let filterable = clips.filter { $0.kind.supportsFilters }
+            if !filterable.isEmpty {
               Divider()
-              Button { e.openTab(.filters) } label: {
-                Label(L("打开滤镜"), systemImage: "circle.lefthalf.filled")
-              }.buttonStyle(QuietButton())
-              if footage.contains(where: { !$0.filters.isEmpty }) {
-                FilterStackRows(editor: e, clips: footage)
+              openFilters
+              if filterable.contains(where: { !$0.filters.isEmpty }) {
+                FilterStackRows(editor: e, clips: filterable)
               }
             }
             Divider()

@@ -123,9 +123,7 @@ struct AudioSignal {
     let a = max(lower, origin)
     let b = min(upper, Double(clip.end))
     guard b > a else { return 0 }
-    let start = clip.sourceIn + (a - origin) * clip.effectiveRate
-    let end = clip.sourceIn + (b - origin) * clip.effectiveRate
-    return wave.peak(from: start, to: end) * clip.volume * fades.gain(at: (a + b) / 2)
+    return wave.peak(for: clip, from: a - origin, to: b - origin) * clip.volume * fades.gain(at: (a + b) / 2)
   }
 }
 

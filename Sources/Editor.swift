@@ -600,6 +600,7 @@ final class Editor: ObservableObject {
       !slice.clips.contains(where: { slice.stills[$0.id] != nil }),
       (clip.start..<clip.end).contains(frame), let id = clip.asset,
       let sourceMap = slice.sources[clip.id], sourceMap.opaque,
+      !sourceMap.transitionSamples.contains(where: { $0.visible.contains(frame) }),
       let media = p.asset(id), !media.isStill else { return nil }
     let range = slice.timeRange
     let start = max(clip.start, Int((range.start.seconds * Double(fps)).rounded()))
@@ -828,7 +829,8 @@ final class Editor: ObservableObject {
       let after = snap.clips.filter { $0.kind.isMedia }
       guard before.count == after.count,
         zip(before, after).allSatisfy({ $0.sameSource(as: $1) }),
-        snap.hasSameTimelineMedia(as: previous)
+        snap.hasSameTimelineMedia(as: previous),
+        snap.videoTransitionSamples == previous.videoTransitionSamples
       else { return nil }
       let changedVideoGroup = zip(before, after).contains { $0.kind == .video && $0.groupID != $1.groupID }
       if changedVideoGroup,
@@ -1010,7 +1012,7 @@ final class Editor: ObservableObject {
 
   func beginBackgroundColorPick(clipID: UUID, filterIndex: Int) {
     finishWorkspaceTextEditing()
-    guard selectedIDs == [clipID], let clip, clip.kind == .video,
+    guard selectedIDs == [clipID], let clip, clip.kind.supportsFilters,
       clip.filters.indices.contains(filterIndex), clip.filters[filterIndex].look == .backgroundKey
     else { return }
     if backgroundColorPick?.clipID == clipID && backgroundColorPick?.filterIndex == filterIndex {
@@ -1044,6 +1046,9 @@ final class Editor: ObservableObject {
     preparingBackgroundPick = pick.token
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let image = autoreleasepool {
+        if clip.kind == .editorial, let slice = composition.instruction(at: pick.frame) as? Slice {
+          return slice.painter.backgroundKeyPreview(clip, frame: pick.frame, filterIndex: pick.filterIndex)
+        }
         guard let snapshot = composition.canvasFrame(at: pick.frame),
           let picture = snapshot.pictures[pick.clipID] else { return nil as CGImage? }
         return snapshot.painter.backgroundKeyPreview(clip, picture: picture, frame: pick.frame,
@@ -1091,7 +1096,7 @@ final class Editor: ObservableObject {
 
   func editSelectedFilters(_ edit: (inout [ClipFilter]) -> Void) {
     editFilterStacks(Set(selectedIDs), edit)
-    let clips = selectedClips.filter { $0.kind == .video }
+    let clips = selectedClips.filter { $0.kind.supportsFilters }
     if let clip = clips.first, !clips.contains(where: { ($0.start..<$0.end).contains(transport.frame) }) {
       seek(clip.start)
     }
@@ -1100,7 +1105,7 @@ final class Editor: ObservableObject {
   func editFilterStacks(_ ids: Set<UUID>, _ edit: (inout [ClipFilter]) -> Void) {
     change { project in
       for i in project.clips.indices
-      where ids.contains(project.clips[i].id) && project.clips[i].kind == .video {
+      where ids.contains(project.clips[i].id) && project.clips[i].kind.supportsFilters {
         var filters = project.clips[i].filters
         edit(&filters)
         if filters != project.clips[i].filters { project.clips[i].filters = filters }
@@ -1255,6 +1260,39 @@ final class Editor: ObservableObject {
     })
     window.beginSheet(panel) { _ in panel.contentView = nil }
   }
+
+  private var patternImageRequest: UUID?
+
+  func choosePatternImage(for id: UUID) {
+    guard let window = sheetWindow, p.clips.contains(where: { $0.id == id && $0.editorial?.style == .pattern })
+    else { return }
+    pause()
+    let request = UUID()
+    patternImageRequest = request
+    let generation = generation
+    let picker = NSOpenPanel()
+    picker.allowedContentTypes = [.image]
+    picker.allowsMultipleSelection = false
+    picker.beginSheetModal(for: window) { [weak self] response in
+      guard response == .OK, let url = picker.url else { return }
+      DispatchQueue.global(qos: .userInitiated).async {
+        let picture = EditorialCardImages.prepare(url)
+        DispatchQueue.main.async {
+          guard let self, self.generation == generation, self.patternImageRequest == request,
+            self.p.clips.contains(where: { $0.id == id && $0.editorial?.style == .pattern }) else { return }
+          self.patternImageRequest = nil
+          guard let picture else { self.error = L("无法读取图案图片。"); return }
+          self.edit(id) { clip in
+            guard var settings = clip.editorial?.patternSettings else { return }
+            settings.motif = .custom
+            settings.picture = picture
+            clip.editorial?.pattern = settings
+          }
+        }
+      }
+    }
+  }
+
   private func insertAnnotation(_ clip: Clip) {
     var c = clip
     c.length = min(c.length, maxFrames - c.start)
@@ -1473,10 +1511,11 @@ final class Editor: ObservableObject {
     let id = c.id
     c.id = UUID()
     c.kind = .audio
-    if c.motion == .path || c.motion == .audioPulse {
+    if c.motion == .path || c.motion == .audioPulse || c.motion == .linearMove {
       c.motion = .none
       c.motionPath = nil
       c.audioMotion = nil
+      c.linearMotion = nil
     }
     c.pictureInset = nil
     c.from = nil
@@ -1592,7 +1631,7 @@ final class Editor: ObservableObject {
     let asset = p.asset(c.asset)
     let timedSource = c.kind.isMedia && asset?.isStill != true
     if edge < 0 {
-      let available = timedSource ? Int(floor(c.sourceIn / c.effectiveRate + 1e-8)) : c.start
+      let available = timedSource && c.audioLoop == nil ? Int(floor(c.sourceIn / c.effectiveRate + 1e-8)) : c.start
       return -min(c.start, available)...(c.length - 1)
     }
     let length = timedSource ? c.maximumLength(assetFrames: asset?.frames ?? maxFrames) : maxFrames - c.start
@@ -1623,15 +1662,13 @@ final class Editor: ObservableObject {
         v.start = c.start + shift
         v.length = c.length - shift
         if c.kind == .timer { v.timerPhase = (c.timerPhase ?? 0) + shift }
-        v.editorial?.shiftReveal(by: -shift)
-        if shift > 0 { v.motionPath = c.pathMotion(in: v.start..<v.end) }
-        if timedSource { v.setSource(c.sourceFrame(at: c.start + shift), c.sourceEnd) }
+        v.editorial?.trimStart(by: shift)
+        if shift > 0 { v.trimTravel(from: c, to: v.start..<v.end) }
+        if timedSource { v.trimSource(from: c) }
       } else if edge > 0 {
         v.length = c.length + shift
-        if shift < 0 { v.motionPath = c.pathMotion(in: v.start..<v.end) }
-        if timedSource {
-          v.setSource(c.sourceIn, c.sourceIn + Double(v.length) * c.effectiveRate)
-        }
+        if shift < 0 { v.trimTravel(from: c, to: v.start..<v.end) }
+        if timedSource { v.trimSource(from: c) }
       } else {
         v.start = c.start + shift
       }
@@ -1811,7 +1848,7 @@ final class Editor: ObservableObject {
           var replacement = try result.get()
           replacement.id = m.id
           let needed = self.p.clips.lazy.filter { $0.asset == m.id }
-            .map { Int(ceil($0.sourceEnd - 1e-8)) }.max() ?? 0
+            .map { Int(ceil($0.requiredSourceEnd - 1e-8)) }.max() ?? 0
           guard replacement.isStill == original.isStill, replacement.isStill || replacement.frames >= needed,
             !original.video || replacement.video, !original.audio || replacement.audio
           else { throw EditError.message(L("替代素材需要包含原有轨道，且时长要覆盖所有剪辑。")) }

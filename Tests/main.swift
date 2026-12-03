@@ -485,6 +485,39 @@ precondition(decoded.first?.text == "第一行\n第二行" && decoded.first?.len
 print(
   "Passed region containment, sample mapping, spotlight brightness, transition timing, ripple and SRT checks."
 )
+
+do {
+  let source = Media(path: "/tmp/comparison-source.mp4", frames: 180, video: true, audio: false)
+  let other = Media(path: "/tmp/other-source.mp4", frames: 180, video: true, audio: false)
+  let before = Clip(kind: .video, asset: source.id, start: 0, length: 60)
+  var after = Clip(kind: .video, asset: source.id, start: 60, length: 60)
+  after.offset = 60
+  var edit = Project()
+  edit.assets = [source, other]
+  edit.clips = [before, after]
+  try edit.setTransition(after.id, frames: 20, style: .comparison)
+  precondition(edit.videoTransitionSamples == [
+    before.id: [.init(visible: 50..<70, authored: 50..<51)],
+    after.id: [.init(visible: 50..<70, authored: 69..<70)]
+  ])
+  try edit.setTransition(after.id, frames: 20, style: .dissolve)
+  precondition(edit.videoTransitionSamples == [
+    before.id: [.init(visible: 50..<70, authored: 50..<60)],
+    after.id: [.init(visible: 50..<70, authored: 60..<70)]
+  ])
+  precondition(edit.videoVisibility == [before.id: 0..<70, after.id: 50..<120])
+  precondition(edit.clips.map(\.start) == [0, 60] && edit.duration == 120)
+  try edit.setTransition(after.id, frames: 20, style: .slide)
+  precondition(edit.videoTransitionSamples.isEmpty)
+  try edit.setTransition(after.id, frames: 20, style: .comparison)
+  edit.clips[1].offset += 1
+  precondition(edit.videoTransitionSamples.isEmpty)
+  edit.clips[1].offset = 60
+  edit.clips[1].asset = other.id
+  precondition(edit.videoTransitionSamples.isEmpty)
+}
+print("Passed distinct dissolve and comparison samples at contiguous cuts, normal handles for other edits, and fixed timeline timing.")
+
 var roundLens = lens
 roundLens.regionShape = .circle
 roundLens.borderColor = "#FF0000"
@@ -1240,15 +1273,20 @@ func artTransitionPixels(_ p: Project, frame: Int, parts: [Clip], preview: Bool 
     UnsafeBufferPointer(start: g.data!.assumingMemoryBound(to: UInt8.self), count: 240 * 160 * 4))
 }
 var exampleArtwork: [Clip] = []
-for (index, kind) in [Kind.text, .rectangle, .ellipse, .audioVisual].enumerated() {
-  var clip = Clip.annotation(kind, at: index * 90)
+for (index, kind) in [Kind.text, .rectangle, .ellipse, .audioVisual, .editorial].enumerated() {
+  var clip = kind == .editorial ? EditorialStyle.stripes.clip(at: index * 90) : Clip.annotation(kind, at: index * 90)
   clip.text = "Motion"
   clip.color = "#F19230"
   if kind.supportsShapeAppearance { clip.shapeAppearance = ShapeAppearance(fill: .solid) }
   if kind == .audioVisual {
     clip.audioVisualization = AudioVisualization(source: animationAudio.id, style: .bars)
   }
-  exampleArtwork.append(clip)
+  if kind == .editorial {
+    clip.w = 0.42
+    clip.h = 0.26
+  } else {
+    exampleArtwork.append(clip)
+  }
   var edgeProject = Project()
   edgeProject.clips = [clip]
   let edges = TransitionTarget.cardTargets(for: [clip])
@@ -1326,6 +1364,32 @@ if let path = ProcessInfo.processInfo.environment["MAOMI_ARTWORK_TRANSITION_QA"]
   try artworkCuts.write(to: URL(fileURLWithPath: path))
 }
 print("Passed all artwork transition looks, layer isolation, same-track joins, transfer and persistence.")
+
+do {
+  let first = EditorialStyle.stripes.clip(at: 0)
+  var second = EditorialStyle.pattern.clip(at: first.end)
+  second.color = "#F2C878"
+  var project = Project()
+  project.clips = [first, second]
+  let dropped = TransitionTarget.at(x: Double(first.end), first: 0, per: 1, clips: project.clips,
+                                    joins: project.artworkJoins)
+  precondition(dropped == [.join(second.id)])
+  try project.placeTransition(.dissolve, on: dropped, preferredFrames: 20)
+  let join = project.artworkJoins.first!
+  precondition(join.active && join.range.count == 20 && join.frame == first.end)
+  precondition(project.clips.map(\.start) == [0, first.end] && project.duration == second.end)
+  let frame = join.frame
+  let blend = artTransitionPixels(project, frame: frame, parts: project.clips)
+  precondition(blend == artTransitionPixels(project, frame: frame, parts: project.clips, preview: true))
+  precondition(blend != artTransitionPixels(project, frame: frame, parts: [first]))
+  precondition(blend != artTransitionPixels(project, frame: frame, parts: [second]))
+  let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(decoded == project && decoded.transitionEffect(.join(second.id))?.style == .dissolve)
+  if let path = ProcessInfo.processInfo.environment["MAOMI_QUICK_TRANSITION_QA"] {
+    try project.write(to: URL(fileURLWithPath: path))
+  }
+}
+print("Passed animated Quick Graphic edge and seam transitions, preview/export parity, and unchanged timeline timing.")
 
 
 var groups = Project()
@@ -2049,6 +2113,297 @@ func graphicsPixels(_ clip: Clip, frame: Int, painter: FramePainter) -> [UInt8] 
   return Array(UnsafeBufferPointer(
     start: g.data!.assumingMemoryBound(to: UInt8.self), count: g.bytesPerRow * g.height))
 }
+do {
+  var linear = EditorialStyle.stripes.clip(at: 0)
+  linear.editorial?.stripes?.direction = 0
+  linear.editorial?.stripes?.speed = 1
+  var radial = linear
+  radial.editorial?.stripes?.pattern = .radial
+  radial.editorial?.stripes?.background = "#22283D"
+  radial.color = "#FF8F56"
+  let preview = FramePainter(Project(), graphicsSize, preview: true)
+  let export = FramePainter(Project(), graphicsSize)
+  func rendered(_ clip: Clip, _ frame: Int = 0) -> [UInt8] {
+    graphicsPixels(clip, frame: frame, painter: export)
+  }
+  for clip in [linear, radial] {
+    precondition(rendered(clip) != rendered(clip, 9))
+    precondition(rendered(clip) == rendered(clip, 30))
+    precondition(rendered(clip, 9) == graphicsPixels(clip, frame: 9, painter: preview))
+    let tail = clip.segment(9..<clip.end, timedSource: false)
+    precondition(rendered(tail, 17) == rendered(clip, 17))
+  }
+  var changed = radial
+  changed.editorial?.stripes?.clockwise = false
+  precondition(rendered(changed) == rendered(radial) && rendered(changed, 9) != rendered(radial, 9))
+  changed.editorial?.stripes?.speed = 0
+  precondition(rendered(changed) == rendered(changed, 9))
+
+  func bands(in pixels: [UInt8]) -> Int {
+    let row = 180 * 640 * 4
+    var count = 0
+    var white = false
+    for x in 0..<640 {
+      let next = pixels[row + x * 4 + 2] > 230
+      if next && !white { count += 1 }
+      white = next
+    }
+    return count
+  }
+  precondition(bands(in: rendered(linear)) == 6)
+  changed = linear
+  changed.editorial?.stripes?.density = 12
+  precondition(bands(in: rendered(changed)) == 12)
+  changed.editorial?.stripes?.direction = 180
+  precondition(rendered(changed, 9) != rendered(linear, 9))
+
+  var project = Project()
+  linear.editorial?.stripes?.direction = 47
+  linear.editorial?.stripes?.speed = 1.4
+  radial.id = UUID()
+  radial.start = linear.end
+  radial.editorial?.stripes?.density = 13
+  radial.editorial?.stripes?.clockwise = false
+  project.clips = [linear, radial]
+  let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(decoded == project)
+  var copied = linear
+  copied.applyProperties(from: radial)
+  precondition(copied.color == radial.color && copied.editorial?.stripeSettings == radial.editorial?.stripeSettings)
+  if let path = ProcessInfo.processInfo.environment["MAOMI_STRIPE_QA"] {
+    try project.write(to: URL(fileURLWithPath: path))
+  }
+}
+print("Passed linear and radial stripes, period and phase continuity, rotation, density, property copying and preview/export parity.")
+do {
+  let scratch = try MediaScratch.shared.make(.png)
+  let icon = bitmap(80, 48)!
+  icon.setFillColor(ink("#FFAE65"))
+  icon.fill(CGRect(x: 2, y: 17, width: 76, height: 14))
+  icon.fill(CGRect(x: 33, y: 2, width: 14, height: 44))
+  try StillImages.writePNG(icon.makeImage()!, to: scratch.url)
+  let picture = EditorialCardImages.prepare(scratch.url)!
+  precondition(EditorialCardImages.photo(picture)!.width == 80)
+  let preview = FramePainter(Project(), graphicsSize, preview: true)
+  let export = FramePainter(Project(), graphicsSize)
+  var project = Project()
+  var openingFrames: [[UInt8]] = []
+  for (index, motif) in EditorialMotif.allCases.enumerated() {
+    var clip = EditorialStyle.pattern.clip(at: index * 60)
+    clip.length = 60
+    clip.editorial?.pattern?.motif = motif
+    clip.editorial?.pattern?.picture = motif == .custom ? picture : nil
+    let first = graphicsPixels(clip, frame: clip.start, painter: export)
+    let next = graphicsPixels(clip, frame: clip.start + 9, painter: export)
+    precondition(!openingFrames.contains(first) && first != next)
+    openingFrames.append(first)
+    precondition(next == graphicsPixels(clip, frame: clip.start + 9, painter: preview))
+    let split = clip.segment((clip.start + 7)..<clip.end, timedSource: false)
+    precondition(next == graphicsPixels(split, frame: clip.start + 9, painter: export))
+    if motif == .custom {
+      let sample = (180 * 640 + 320) * 4
+      precondition(first[sample + 2] == 255 && first[sample + 1] == 174)
+      // Transparent space between the cross's arms should reveal the pattern background.
+      let gap = (168 * 640 + 330) * 4
+      precondition(first[gap + 2] == 23 && first[gap + 1] == 38)
+      var customSpin = clip
+      customSpin.editorial?.pattern?.globalRotation = false
+      customSpin.editorial?.pattern?.selfRotation = PatternSpin()
+      precondition(graphicsPixels(customSpin, frame: clip.start + 9, painter: export) != first)
+    }
+    project.clips.append(clip)
+  }
+  var edited = project.clips[2]
+  edited.editorial?.pattern?.clockwise = false
+  precondition(graphicsPixels(edited, frame: edited.start + 9, painter: export)
+    != graphicsPixels(project.clips[2], frame: edited.start + 9, painter: export))
+  edited.editorial?.pattern?.rpm = 0
+  precondition(graphicsPixels(edited, frame: edited.start, painter: export)
+    == graphicsPixels(edited, frame: edited.start + 9, painter: export))
+  var copied = project.clips[0]
+  copied.applyProperties(from: project.clips[3])
+  precondition(copied.editorial?.patternSettings == project.clips[3].editorial?.patternSettings)
+  let reopened = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(reopened == project && project.assets.isEmpty)
+  if let path = ProcessInfo.processInfo.environment["MAOMI_PATTERN_QA"] {
+    try project.write(to: URL(fileURLWithPath: path))
+  }
+}
+print("Passed rotating motifs, embedded transparent image import, direction, phase continuity and preview/export parity.")
+do {
+  var global = EditorialStyle.pattern.clip(at: 0)
+  global.length = 60
+  global.editorial?.pattern?.motif = .capsule
+  let painter = FramePainter(Project(), graphicsSize)
+  let preview = FramePainter(Project(), graphicsSize, preview: true)
+  func rendered(_ clip: Clip, _ frame: Int) -> [UInt8] {
+    graphicsPixels(clip, frame: frame, painter: painter)
+  }
+  var still = global
+  still.editorial?.pattern?.globalRotation = false
+  var spin = still
+  spin.editorial?.pattern?.selfRotation = PatternSpin(clockwise: false, rpm: 30)
+  var drift = still
+  drift.editorial?.pattern?.movement = PatternMovement(direction: 90, speed: 0.25)
+  var combined = global
+  combined.editorial?.pattern?.selfRotation = spin.editorial?.pattern?.selfRotation
+  combined.editorial?.pattern?.movement = drift.editorial?.pattern?.movement
+  let start = rendered(still, 0)
+  precondition(start == rendered(still, 9))
+  var poses: [[UInt8]] = [start]
+  for clip in [global, spin, drift, combined] {
+    precondition(rendered(clip, 0) == start)
+    let active = rendered(clip, 9)
+    precondition(!poses.contains(active) && active == graphicsPixels(clip, frame: 9, painter: preview))
+    poses.append(active)
+    let tail = clip.segment(7..<clip.end, timedSource: false)
+    precondition(rendered(tail, 9) == active)
+  }
+  let selfOnly = spin.editorial!.patternSettings!
+  precondition(selfOnly.angle(at: 9) == selfOnly.angle(at: 0) && selfOnly.motifAngle(at: 9) != 0)
+  let layered = combined.editorial!.patternSettings!
+  let angle = layered.angle(at: 3)
+  let local = layered.gridOffset(at: 3, angle: angle, spacing: 60, size: graphicsSize)
+  let canvasOffset = local.applying(CGAffineTransform(rotationAngle: angle))
+  precondition(abs(canvasOffset.x) < 1e-8 && abs(canvasOffset.y + 9) < 1e-8)
+
+  var repeating = still.editorial!.patternSettings!
+  repeating.movement = PatternMovement(direction: 75, speed: 1)
+  let fixedAngle = repeating.angle(at: 0)
+  let beforeWrap = repeating.gridOffset(at: 9, angle: fixedAngle, spacing: 60, size: graphicsSize)
+  let afterWrap = repeating.gridOffset(at: 10, angle: fixedAngle, spacing: 60, size: graphicsSize)
+  precondition(abs(beforeWrap.y + 108) < 1e-8)
+  precondition(abs(afterWrap.y.truncatingRemainder(dividingBy: 120)) < 1e-8)
+
+  var dot = spin
+  dot.editorial?.pattern?.motif = .dot
+  precondition(rendered(dot, 0) == rendered(dot, 9))
+
+  var motionDemo = Project()
+  motionDemo.clips = [global, spin, drift, combined].enumerated().map { index, original in
+    var clip = original
+    clip.id = UUID()
+    clip.start = index * clip.length
+    return clip
+  }
+  let saved = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(motionDemo)).checked()
+  precondition(saved == motionDemo)
+  if let path = ProcessInfo.processInfo.environment["MAOMI_PATTERN_MOTION_QA"] {
+    try motionDemo.write(to: URL(fileURLWithPath: path))
+  }
+}
+print("Passed independent layout rotation, motif spin, canvas drift, staggered wrap, compositing and timeline round trips.")
+do {
+  var ticker = EditorialStyle.scrollingText.clip(at: 0)
+  ticker.text = "滚动文字  ·  MaoMiJian  ·  实时消息"
+  ticker.editorial?.scroller?.speed = 780
+  ticker.editorial?.scroller?.backgroundOpacity = 0
+  let painter = FramePainter(Project(), graphicsSize)
+  let preview = FramePainter(Project(), graphicsSize, preview: true)
+  let first = graphicsPixels(ticker, frame: 0, painter: painter)
+  let moving = graphicsPixels(ticker, frame: 11, painter: painter)
+  precondition(first != moving && moving == graphicsPixels(ticker, frame: 11, painter: preview))
+  let tail = ticker.segment(7..<ticker.end, timedSource: false)
+  precondition(graphicsPixels(tail, frame: 11, painter: painter) == moving)
+  var poses: [[UInt8]] = [moving]
+  for direction in ScrollingDirection.allCases {
+    var clip = ticker
+    clip.setScrollingDirection(direction)
+    clip.text = "新消息 / News\n明日节目预告\n彩蛋放送"
+    clip.editorial?.scroller?.repeats = false
+    let start = graphicsPixels(clip, frame: 0, painter: painter)
+    let next = graphicsPixels(clip, frame: 15, painter: painter)
+    precondition(!start.enumerated().contains { $0.offset % 4 == 2 && $0.element > 220 })
+    precondition(next.enumerated().contains { $0.offset % 4 == 2 && $0.element > 220 })
+    precondition(!poses.contains(next))
+    poses.append(next)
+  }
+  var credits = ticker
+  credits.id = UUID()
+  credits.start = ticker.end
+  credits.setScrollingDirection(.up)
+  precondition(credits.y == EditorialScroller.verticalPosition && credits.h == EditorialScroller.verticalHeight)
+  credits.text = "毛咪剪\n\n剪辑与制作\n独立创作团队\n\n感谢观看！"
+  credits.editorial?.scroller?.speed = 295
+  credits.editorial?.scroller?.background = "#17263A"
+  credits.editorial?.scroller?.backgroundOpacity = 1
+  ticker.editorial?.scroller?.backgroundOpacity = 1
+  var resized = ticker
+  resized.h = 0.2
+  resized.setScrollingDirection(.up)
+  precondition(resized.h == 0.2)
+  var demo = Project()
+  demo.backgroundColor = "#2D4561"
+  demo.clips = [ticker, credits]
+  let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(demo)).checked()
+  precondition(restored == demo)
+  if let path = ProcessInfo.processInfo.environment["MAOMI_SCROLL_TEXT_QA"] {
+    try demo.write(to: URL(fileURLWithPath: path))
+  }
+}
+print("Passed rolling text, four directions, single pass, looping, viewport changes, trimming and preview/export parity.")
+
+do {
+  let editor = Editor()
+  let ticker = EditorialStyle.scrollingText.clip(at: 0)
+  let pattern = EditorialStyle.pattern.clip(at: 0)
+  editor.change { project in
+    project.clips = [ticker, pattern]
+    project.group([ticker.id, pattern.id])
+  }
+  editor.selected = ticker.id
+  editor.addFilter(.neon)
+  editor.addFilter(.vhs)
+  precondition(editor.p.clips.allSatisfy { $0.filters.map(\.look) == [.neon, .vhs] })
+  editor.undo()
+  precondition(editor.p.clips.allSatisfy { $0.filters.map(\.look) == [.neon] })
+  var video = Clip(kind: .video, start: 0, length: 60)
+  video.applyProperties(from: editor.p.clips[0])
+  precondition(video.filters.map(\.look) == [.neon])
+  var restored = pattern
+  restored.applyProperties(from: video)
+  precondition(restored.filters == video.filters)
+
+  var bare = ticker
+  bare.editorial?.scroller?.backgroundOpacity = 0
+  var filtered = bare
+  filtered.filters = [.init(look: .neon, fadeInFrames: 8, fadeOutFrames: 8),
+                      .init(look: .vhs, fadeInFrames: 8, fadeOutFrames: 8)]
+  let painter = FramePainter(Project(), graphicsSize)
+  let preview = FramePainter(Project(), graphicsSize, preview: true)
+  let middle = graphicsPixels(filtered, frame: 20, painter: painter)
+  let original = graphicsPixels(bare, frame: 20, painter: painter)
+  precondition(middle != original && middle == graphicsPixels(filtered, frame: 20, painter: preview))
+  precondition(middle != graphicsPixels(filtered, frame: 32, painter: painter))
+  for frame in [0, filtered.end - 1] {
+    precondition(graphicsPixels(filtered, frame: frame, painter: painter)
+      == graphicsPixels(bare, frame: frame, painter: painter))
+  }
+  // An empty transparent bar must not become visible through the VHS overlay.
+  var blank = filtered
+  blank.text = ""
+  var blankUnfiltered = blank
+  blankUnfiltered.filters = []
+  precondition(graphicsPixels(blank, frame: 20, painter: painter)
+    == graphicsPixels(blankUnfiltered, frame: 20, painter: painter))
+  var title = EditorialStyle.chapter.clip(at: 0)
+  title.x = 0.62
+  title.w = 0.56
+  title.filters = [.init(look: .backgroundKey)]
+  let keyed = painter.backgroundKeyPreview(title, frame: 30, filterIndex: 0)!
+  precondition(BackgroundKey.sample(keyed, at: CGPoint(x: 0.8, y: 0.85)) != nil)
+  precondition(BackgroundKey.sample(keyed, at: CGPoint(x: 0.1, y: 0.85)) == nil)
+
+  var project = Project()
+  project.clips = [filtered]
+  let roundTrip = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(roundTrip == project)
+  if let path = ProcessInfo.processInfo.environment["MAOMI_QUICK_FILTER_QA"] {
+    try project.write(to: URL(fileURLWithPath: path))
+  }
+}
+print("Passed Quick Graphic filter editing, undo, properties, fades, transparency, eyedropper and preview parity.")
+
 var renderedCharts = [[UInt8]]()
 var fixture = Project()
 for kind in ChartKind.allCases {
@@ -2229,15 +2584,13 @@ func assertCovered(_ clip: Clip, _ geometry: VisualGeometry, at frame: Int) {
   let corners = [CGPoint.zero, CGPoint(x: graphicsSize.width, y: 0),
     CGPoint(x: 0, y: graphicsSize.height), CGPoint(x: graphicsSize.width, y: graphicsSize.height)]
   for p in corners {
-    let local = CGPoint(x: (p.x - placement.center.x) / placement.scale,
-                        y: (p.y - placement.center.y) / placement.scale)
-      .applying(CGAffineTransform(rotationAngle: -clip.angle * .pi / 180))
+    let local = p.applying(placement.transform(degrees: clip.angle).inverted())
     precondition(geometry.visible.insetBy(dx: -1e-7, dy: -1e-7).contains(local))
   }
 }
 let fitting = VisualGeometry(clip: moving, canvas: graphicsSize, aspect: display)
-precondition(abs(moving.placement(at: moving.start, canvas: graphicsSize, geometry: fitting).scale - 1.4) < 1e-9)
-precondition(moving.placement(at: moving.end - 1, canvas: graphicsSize, geometry: fitting).scale == 1)
+precondition(abs(moving.placement(at: moving.start, canvas: graphicsSize, geometry: fitting).scaleX - 1.4) < 1e-9)
+precondition(moving.placement(at: moving.end - 1, canvas: graphicsSize, geometry: fitting).scaleX == 1)
 for f in moving.start..<moving.end { assertCovered(moving, fitting, at: f) }
 moving.visualScale = 3.8
 moving.angle = 33
@@ -2246,19 +2599,19 @@ moving.y = 0.35
 moving.sourceCrop = SourceCrop(left: 0.11, top: 0.1, right: 0.07, bottom: 0.13)
 let rotated = VisualGeometry(clip: moving, canvas: graphicsSize, aspect: display)
 for f in moving.start..<moving.end { assertCovered(moving, rotated, at: f) }
-precondition(moving.placement(at: moving.end - 1, canvas: graphicsSize, geometry: rotated).scale < 1)
+precondition(moving.placement(at: moving.end - 1, canvas: graphicsSize, geometry: rotated).scaleX < 1)
 let animatedGeometry = moving
 moving.motionContinuous = true
 let loopStart = moving.placement(at: moving.start, canvas: graphicsSize, geometry: rotated)
 let loopReturn = moving.placement(at: moving.start + moving.motionFrames, canvas: graphicsSize, geometry: rotated)
-precondition(abs(loopStart.scale - loopReturn.scale) < 1e-9)
+precondition(abs(loopStart.scaleX - loopReturn.scaleX) < 1e-9)
 let small = VisualGeometry(clip: Clip(kind: .video, start: 0, length: 90, visualScale: 0.4),
                           canvas: graphicsSize, aspect: display)
 precondition(!moving.placement(at: moving.start, canvas: graphicsSize, geometry: small).anchorsToCanvas)
 moving.motion = .pushIn
 moving.motionContinuous = false
-precondition(moving.placement(at: moving.start, canvas: graphicsSize).scale == 1)
-precondition(abs(moving.placement(at: moving.end - 1, canvas: graphicsSize).scale - 1.4) < 1e-9)
+precondition(moving.placement(at: moving.start, canvas: graphicsSize).scaleX == 1)
+precondition(abs(moving.placement(at: moving.end - 1, canvas: graphicsSize).scaleX - 1.4) < 1e-9)
 let persistedMotion = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(animatedGeometry))
 precondition(persistedMotion == animatedGeometry)
 print("Passed chart data editor round trips, configurable shake, zoom endpoints, and crop/rotation edge coverage.")
@@ -2306,6 +2659,91 @@ func quickPixel(_ g: CGContext, x: Int, y: Int) -> [UInt8] {
   let i = y * g.bytesPerRow + 4 * x
   return [bytes[i + 2], bytes[i + 1], bytes[i]]
 }
+do {
+  var shape = Clip.annotation(.rectangle, at: 0)
+  shape.length = 42
+  shape.w = 0.28
+  shape.h = 0.40
+  shape.color = "#009AF5"
+  shape.shapeAppearance = ShapeAppearance(fill: .solid)
+  shape.motion = .bounce
+  shape.motionFrames = 20
+  let asset = Media(path: "/bounce.png", frames: 42, video: true, audio: false, still: true)
+  var image = Clip(kind: .video, asset: asset.id, start: 0, length: 42)
+  image.motion = .bounce
+  image.motionFrames = 20
+  image.visualScale = 0.4
+  let blue = solidShot(shape.color)
+
+  for clip in [shape, image] {
+    var project = Project()
+    project.assets = [asset]
+    project.clips = [clip]
+    let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+    precondition(restored == project)
+    let preview = FramePainter(project, graphicsSize, preview: true)
+    let export = FramePainter(project, graphicsSize)
+    func rect(_ frame: Int) -> CGRect {
+      CanvasObject(clip: clip, frame: frame, canvas: graphicsSize, mediaSize: graphicsSize, style: nil).bounds
+    }
+    func painted(_ frame: Int, with painter: FramePainter) -> CGContext {
+      let g = bitmap(Int(graphicsSize.width), Int(graphicsSize.height))!
+      painter.paint(g, frame: frame, active: [clip]) { _ in Picture(image: blue, still: true) }
+      return g
+    }
+    let rest = rect(0), squash = rect(4), stretch = rect(9)
+    precondition(squash.width > rest.width && squash.height < rest.height * 0.72)
+    precondition(stretch.width < rest.width && stretch.height > rest.height * 1.25)
+    precondition(abs(squash.maxY - rest.maxY) < 1e-8 && abs(stretch.maxY - rest.maxY) < 1e-8)
+    precondition(rect(20) == rest && rect(41) == rest)
+    var upright = clip
+    upright.bounceHorizontalStretch = false
+    let uprightBox = CanvasObject(clip: upright, frame: 4, canvas: graphicsSize,
+                                  mediaSize: graphicsSize, style: nil).bounds
+    precondition(abs(uprightBox.width - rest.width) < 1e-8 && uprightBox.height == squash.height)
+    precondition(abs(uprightBox.maxY - rest.maxY) < 1e-8)
+    let saved = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(upright))
+    precondition(saved == upright && !saved.stretchesBounceWidth && clip.stretchesBounceWidth)
+    for frame in [0, 4, 9, 20] {
+      let a = painted(frame, with: preview), b = painted(frame, with: export)
+      precondition(Data(bytes: a.data!, count: a.bytesPerRow * a.height)
+        == Data(bytes: b.data!, count: b.bytesPerRow * b.height))
+      let box = rect(frame)
+      precondition(quickPixel(a, x: Int(box.midX), y: Int(box.minY) + 2)[2] > 220)
+      precondition(quickPixel(a, x: Int(box.midX), y: Int(box.minY) - 2)[2] < 30)
+      precondition(quickPixel(a, x: Int(box.midX), y: Int(box.maxY) - 2)[2] > 220)
+      precondition(quickPixel(a, x: Int(box.midX), y: Int(box.maxY) + 2)[2] < 30)
+    }
+  }
+
+  shape.motionContinuous = true
+  shape.bounceStrength = 0.5
+  shape.bounceHorizontalStretch = false
+  precondition(shape.placement(at: 4, canvas: graphicsSize).scaleY > 0.8)
+  precondition(shape.placement(at: 24, canvas: graphicsSize).scaleY == shape.placement(at: 4, canvas: graphicsSize).scaleY)
+  var copied = Clip.annotation(.ellipse, at: 0)
+  copied.applyProperties(from: shape)
+  precondition(copied.motion == .bounce && copied.bounceStrength == shape.bounceStrength && copied.motionContinuous == true
+    && !copied.stretchesBounceWidth)
+  var short = shape
+  short.length = 3
+  short.motionContinuous = false
+  precondition(short.placement(at: 2, canvas: graphicsSize).scaleY == 1)
+
+  image.angle = 21
+  image.sourceCrop = SourceCrop(left: 0.14, top: 0.2, right: 0.07, bottom: 0.15)
+  func fixedCorner(_ clip: Clip) -> CGPoint {
+    let geometry = VisualGeometry(clip: clip, canvas: graphicsSize, aspect: display)
+    let transform = clip.placement(at: 4, canvas: graphicsSize, geometry: geometry).transform(degrees: clip.angle)
+    return CGPoint(x: geometry.visible.minX, y: geometry.visible.minY).applying(transform)
+  }
+  let before = fixedCorner(image)
+  let resized = image.resizedFromCorner(3, by: CGSize(width: 29, height: 24), canvas: graphicsSize,
+                                       aspect: display, frame: 4)
+  let after = fixedCorner(resized)
+  precondition(abs(before.x - after.x) < 1e-8 && abs(before.y - after.y) < 1e-8)
+}
+print("Passed bounce squash, stretch, anchor, loop, property copying, canvas bounds, and preview/export parity.")
 let pathStroke = [
   CGPoint(x: 96, y: 96), CGPoint(x: 100, y: 96), CGPoint(x: 106, y: 96),
   CGPoint(x: 140, y: 99), CGPoint(x: 265, y: 134), CGPoint(x: 364, y: 175),
@@ -2373,6 +2811,41 @@ if let folder = ProcessInfo.processInfo.environment["MAOMI_PATH_QA"] {
 }
 print("Passed freehand paths, endpoint and loop handling, constant speed, frame pixels, property copies, split continuity and project round trip.")
 
+do {
+  let editor = Editor()
+  var clip = pathClip
+  clip.start = 19
+  editor.change { $0.clips = [clip] }
+  editor.setMotion(.linearMove, for: [clip.id])
+  editor.editMotion([clip.id]) {
+    var move = LinearMotion()
+    move.x = 0.6
+    move.y = -0.2
+    $0.linearMotion = move
+  }
+  let moving = editor.p.clips[0]
+  precondition(moving.motionPath == nil && moving.motion == .linearMove)
+  let travel = moving.motionOffset(at: moving.end - 1, size: graphicsSize)
+  precondition(travel == CGPoint(x: 384, y: -72))
+  precondition(moving.motionOffset(at: moving.start, size: graphicsSize) == .zero)
+  precondition(moving.motionOffset(at: moving.start + 30, size: graphicsSize) == CGPoint(x: 192, y: -36))
+  var partition = editor.p
+  precondition(partition.cut(clip.id, at: moving.start + 27) != nil)
+  for piece in partition.clips {
+    for frame in piece.start..<piece.end {
+      let original = moving.motionOffset(at: frame, size: graphicsSize)
+      let split = piece.motionOffset(at: frame, size: graphicsSize)
+      precondition(hypot(original.x - split.x, original.y - split.y) < 1e-8)
+    }
+  }
+  var receiver = Clip.annotation(.ellipse, at: 0)
+  receiver.applyProperties(from: moving)
+  precondition(receiver.motion == .linearMove && receiver.linearMotion == moving.linearMotion)
+  let saved = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(partition)).checked()
+  precondition(saved == partition)
+}
+print("Passed linear motion selection, two-axis constant speed, property copies, split continuity and persistence.")
+
 let pipFrame = quickFrame(quickProject, active: [insetClip, backdropClip], at: 40)
 let px = Int(insetClip.x * graphicsSize.width)
 let py = Int(insetClip.y * graphicsSize.height)
@@ -2396,7 +2869,7 @@ precondition(revisedPlot.marker == nil && revisedPlot.valid)
 var quickGraphics = Project()
 let backdropPixel: [UInt8] = [24, 56, 74]
 var renderedStill = [CGImage]()
-for (index, template) in EditorialStyle.allCases.enumerated() {
+for (index, template) in [EditorialStyle.chapter, .metric, .cards].enumerated() {
   var clip = template.clip(at: index * 120)
   clip.editorial?.subtitle = "An editable subtitle"
   if template == .metric {
@@ -2679,7 +3152,7 @@ do {
   var copied = Clip.annotation(.ellipse, at: 0)
   copied.applyProperties(from: art)
   precondition(copied.motion == .audioPulse && copied.audioMotion == art.audioMotion)
-  precondition(art.placement(at: 12, canvas: graphicsSize, audioLevel: 0.4).scale == 1.2)
+  precondition(art.placement(at: 12, canvas: graphicsSize, audioLevel: 0.4).scaleX == 1.2)
   let preview = FramePainter(project, graphicsSize, preview: true, audioMotionSignals: [sourceID: single])
   let export = FramePainter(project, graphicsSize, audioMotionSignals: [sourceID: single])
   func pixels(_ painter: FramePainter, at frame: Int) -> Data {
@@ -2809,6 +3282,71 @@ do {
   precondition(project.clips.allSatisfy { $0.denoise == 0.5 })
 }
 print("Passed audio fade boundaries, shared audio mix ramps, overlap, splitting and property copying.")
+
+do {
+  let source = Media(path: "/tmp/audio-loop.wav", frames: 180, video: false, audio: true)
+  var clip = Clip(kind: .audio, asset: source.id, start: 5, length: 60, offset: 30)
+  clip.setAudioLoop(true)
+  let original = clip
+  let editor = Editor()
+  editor.change { project in
+    project.assets = [source]
+    project.clips = [clip]
+  }
+  editor.move(clip, by: 96, edge: 1)
+  clip = editor.p.clips[0]
+  precondition(clip.length == 156 && clip.sourceLength == 156 && clip.requiredSourceEnd == 90)
+  precondition(clip.effectiveRate == 1 && editor.dragRange(for: original, edge: 1).contains(200))
+  let wave = AudioWaveform(frames: 180, peaks: (0..<180).map { UInt8($0) })
+  precondition(wave.peak(for: clip, from: 6, to: 8) == wave.peak(for: clip, from: 66, to: 68))
+  precondition(wave.peak(for: clip, from: 58, to: 62) == wave.peak(from: 88, to: 90))
+  var project = editor.p
+  _ = try project.checked()
+  let second = project.cut(clip.id, at: clip.start + 73)!
+  let suffix = project.clips.first { $0.id == second }!
+  precondition(suffix.sourceIn == 43 && suffix.audioLoop?.span == clip.audioLoop?.span
+    && suffix.audioLoop?.continues == true)
+  precondition(wave.peak(for: suffix, from: 0, to: 1) == wave.peak(for: clip, from: 73, to: 74))
+  let saved = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(saved == project)
+  clip.setAudioLoop(false)
+  precondition(clip == { var copy = original; copy.setAudioLoop(false); return copy }())
+  editor.undo()
+  precondition(editor.p.clips[0] == original)
+}
+print("Passed audio loop extension, repeated waveform, wraparound splits, disable, undo and project round trip.")
+
+do {
+  let source = Media(path: "/tmp/audio-loop-crossfade.wav", frames: 180, video: false, audio: true)
+  var clip = Clip(kind: .audio, asset: source.id, start: 5, length: 60, offset: 30)
+  clip.setAudioLoop(true)
+  clip.setLoopCrossfade(seconds: 0.4)
+  var extended = clip
+  extended.length = 180
+  extended.trimSource(from: clip)
+  let loop = extended.audioLoop!
+  precondition(loop.span == 60 && loop.overlap == 12 && loop.period == 48)
+  precondition(loop.hasOverlap(in: extended))
+  precondition(!loop.hasOverlap(in: extended.segment(5..<50, timedSource: true)))
+
+  var project = Project()
+  project.assets = [source]
+  project.clips = [extended]
+  let cut = extended.start + 52
+  let id = project.cut(extended.id, at: cut)!
+  var suffix = project.clips.first { $0.id == id }!
+  precondition(suffix.sourceIn == 34 && suffix.audioLoop?.continues == true)
+  precondition(suffix.audioLoop?.hasOverlap(in: suffix) == true)
+  try suffix.retime(2)
+  precondition(suffix.loopCrossfadeSeconds == 0.2 && suffix.audioLoop == project.clips[1].audioLoop)
+  suffix.setLoopCrossfade(seconds: 60)
+  precondition(suffix.audioLoop?.overlap == 30)
+  suffix.setLoopCrossfade(seconds: 0)
+  precondition(suffix.audioLoop?.overlap == 0 && suffix.audioLoop?.span == 60)
+  let roundTrip = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(roundTrip == project)
+}
+print("Passed adjustable audio loop crossfade, half-cycle limit, source phase across a split, retiming and persistence.")
 
 if let root = ProcessInfo.processInfo.environment["MAOMI_AUDIO_EDIT_QA"] {
   let folder = URL(fileURLWithPath: root, isDirectory: true)

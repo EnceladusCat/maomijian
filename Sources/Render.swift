@@ -175,7 +175,9 @@ func artworkBounds(_ c: Clip, size: CGSize, style: CaptionStyle?) -> CGRect {
   // Keep the lower edge in the same place when a second language is added.
   return CGRect(x: -width / 2, y: -base / 2, width: width, height: height)
 }
-func artwork(_ c: Clip, size: CGSize, style: CaptionStyle? = nil, waitingForReveal: Bool = false) -> CGImage? {
+func artwork(
+  _ c: Clip, size: CGSize, style: CaptionStyle? = nil, waitingForReveal: Bool = false, localFrame: Int = 0
+) -> CGImage? {
   let w = max(2, Int((c.w * size.width).rounded()))
   let h = max(2, Int(artworkBounds(c, size: size, style: style).height.rounded()))
   guard let g = bitmap(w, h) else { return nil }
@@ -187,8 +189,14 @@ func artwork(_ c: Clip, size: CGSize, style: CaptionStyle? = nil, waitingForReve
   switch c.kind {
   case .editorial:
     guard let spec = c.editorial else { return nil }
-    EditorialPaint.draw(spec, title: c.text, accent: c.color, in: rect,
-                        progress: waitingForReveal ? 0 : 1, context: g)
+    if let settings = spec.scrollingSettings {
+      let unit = min(size.width, size.height) / 1080
+      ScrollingTextLayout(c.text, settings: settings, color: c.color, width: rect.width, unit: unit)
+        .draw(settings, frame: 0, in: rect, unit: unit, context: g)
+    } else {
+      EditorialPaint.draw(spec, title: c.text, accent: c.color, in: rect,
+                          progress: waitingForReveal ? 0 : 1, frame: localFrame, context: g)
+    }
   case .rectangle, .ellipse:
     ShapePaint.draw(c, in: rect, canvas: size, color: col, context: g)
   case .arrow:
@@ -272,7 +280,7 @@ private func traceGlyphs(
   g.restoreGState()
 }
 
-private func textLines(_ frame: CTFrame, origin: CGPoint) -> [(CTLine, CGPoint)] {
+func textLines(_ frame: CTFrame, origin: CGPoint) -> [(CTLine, CGPoint)] {
   let lines = CTFrameGetLines(frame) as! [CTLine]
   guard !lines.isEmpty else { return [] }
   var origins = [CGPoint](repeating: .zero, count: lines.count)
@@ -373,8 +381,14 @@ final class FramePainter {
   private let audioSignals: [UUID: AudioSignalTrack]
   private let audioMotionSignals: [AudioMotionSource: AudioSignalTrack]
   private var animatedText = [UUID: (Clip, AnimatedTextLayout)]()
-  private var artworks = [UUID: (text: String, waiting: Bool, image: CGImage)]()
+  private struct ArtworkKey: Hashable {
+    let id: UUID
+    let variant: Int
+  }
+  private var artworks = [ArtworkKey: (text: String, waiting: Bool, image: CGImage)]()
   private var textLayouts = [UUID: (text: String, appearance: TextAppearance, color: String, layout: FixedText)]()
+  private var scrollLayouts = [UUID: (
+    text: String, settings: EditorialScroller, color: String, width: CGFloat, layout: ScrollingTextLayout)]()
   private var chartLayouts = [UUID: (
     spec: ChartSpec, aspect: Double, color: String, appearance: ChartAppearance?, layout: ChartLayout)]()
   private let finishedCharts: NSCache<NSUUID, CGImage> = {
@@ -382,8 +396,8 @@ final class FramePainter {
     cache.totalCostLimit = 32 * 1024 * 1024
     return cache
   }()
-  private let filteredStills: NSCache<NSUUID, CGImage> = {
-    let cache = NSCache<NSUUID, CGImage>()
+  private let filteredImages: NSCache<NSString, CGImage> = {
+    let cache = NSCache<NSString, CGImage>()
     cache.totalCostLimit = 64 * 1024 * 1024
     return cache
   }()
@@ -457,15 +471,16 @@ final class FramePainter {
 
   private func image(for c: Clip, at frame: Int, waitingForReveal: Bool = false) -> CGImage? {
     let text = c.displayedText(at: frame)
+    let key = ArtworkKey(id: c.id, variant: c.editorial?.textureVariant(at: frame - c.start) ?? 0)
     lock.lock()
     defer { lock.unlock() }
-    if let cached = artworks[c.id], cached.text == text, cached.waiting == waitingForReveal { return cached.image }
+    if let cached = artworks[key], cached.text == text, cached.waiting == waitingForReveal { return cached.image }
     if artworks.count >= 48 { artworks.removeAll(keepingCapacity: true) }
     var drawing = c
     drawing.text = text
     guard let result = artwork(drawing, size: size, style: project.captionStyle,
-                               waitingForReveal: waitingForReveal) else { return nil }
-    artworks[c.id] = (text, waitingForReveal, result)
+                               waitingForReveal: waitingForReveal, localFrame: frame - c.start) else { return nil }
+    artworks[key] = (text, waitingForReveal, result)
     return result
   }
   private func layout(for c: Clip, appearance: TextAppearance, at frame: Int) -> FixedText {
@@ -491,13 +506,35 @@ final class FramePainter {
       return layout
     }
   }
-  private func footage(
-    _ picture: Picture, clip: Clip, filters: [ClipFilter], cacheable: Bool
+  private func scrollingLayout(for clip: Clip, settings: EditorialScroller, width: CGFloat,
+                               unit: CGFloat) -> ScrollingTextLayout {
+    lock.withLock {
+      if let cached = scrollLayouts[clip.id], cached.text == clip.text, cached.settings == settings,
+        cached.color == clip.color, cached.width == width { return cached.layout }
+      if scrollLayouts.count >= 24 { scrollLayouts.removeAll(keepingCapacity: true) }
+      let layout = ScrollingTextLayout(clip.text, settings: settings, color: clip.color, width: width, unit: unit)
+      scrollLayouts[clip.id] = (clip.text, settings, clip.color, width, layout)
+      return layout
+    }
+  }
+  private func sampledFilters(_ clip: Clip, at frame: Int) -> (filters: [ClipFilter], stable: Bool) {
+    var stable = true
+    let filters = clip.filters.compactMap { filter -> ClipFilter? in
+      var current = filter
+      current.amount = clip.filterIntensity(filter, at: frame)
+      if filter.look != .camera && current.amount != filter.amount { stable = false }
+      return current.amount > 0 ? current : nil
+    }
+    return (filters, stable)
+  }
+
+  private func filteredImage(
+    _ source: CGImage, clipID: UUID, filters: [ClipFilter], cacheable: Bool, variant: Int = 0
   ) -> CGImage {
-    let styles = filters.filter { $0.amount > 0 && $0.look != .camera }
-    guard !styles.isEmpty else { return picture.image }
+    let styles = filters.filter { $0.look != .camera }
+    guard !styles.isEmpty else { return source }
     func filtered() -> CGImage {
-      styles.reduce(picture.image) { image, filter in
+      styles.reduce(source) { image, filter in
         switch filter.look {
         case .prism: return ChromaticRadial.shift(image, amount: filter.amount)
         case .backgroundKey:
@@ -507,11 +544,11 @@ final class FramePainter {
         }
       }
     }
-    guard picture.still, cacheable else { return filtered() }
-    let key = clip.id as NSUUID
-    if let cached = filteredStills.object(forKey: key) { return cached }
+    guard cacheable else { return filtered() }
+    let key = "\(clipID)-\(variant)" as NSString
+    if let cached = filteredImages.object(forKey: key) { return cached }
     let rendered = filtered()
-    filteredStills.setObject(rendered, forKey: key, cost: rendered.bytesPerRow * rendered.height)
+    filteredImages.setObject(rendered, forKey: key, cost: rendered.bytesPerRow * rendered.height)
     return rendered
   }
   private struct LensPatch {
@@ -871,12 +908,12 @@ final class FramePainter {
     let W = size.width
     let H = size.height
     let sample = bound(frame, c.start, c.end - 1)
-    let placement = c.placement(at: sample, canvas: size, audioLevel: audioMotionLevel(for: c, at: sample))
+    let placement = c.placement(at: sample, canvas: size, captionStyle: project.captionStyle,
+                                audioLevel: audioMotionLevel(for: c, at: sample))
     g.saveGState()
-    g.translateBy(x: placement.center.x, y: placement.center.y)
-    g.rotate(by: c.angle * .pi / 180)
+    g.concatenate(placement.transform(degrees: c.angle))
     g.setAlpha(c.opacity)
-    g.scaleBy(x: placement.scale, y: -placement.scale)
+    g.scaleBy(x: 1, y: -1)
     let unit = min(W, H) / 1080
     if let style = c.audioVisualization, c.kind == .audioVisual {
       if let source = style.source, let track = audioSignals[source] {
@@ -886,20 +923,7 @@ final class FramePainter {
                               in: CGRect(x: -w / 2, y: -h / 2, width: w, height: h), context: g)
       }
     } else if let spec = c.editorial, c.kind == .editorial {
-      let w = c.w * W, h = c.h * H
-      let rect = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
-      let progress = spec.progress(frame: sample, clip: c)
-      let opacity = c.opacity * spec.exitOpacity(frame: sample, clip: c)
-      let waiting = progress == 0 && spec.activeMetricReveal != nil
-      if opacity > 0, progress >= 1 || waiting, let image = image(for: c, at: sample, waitingForReveal: waiting) {
-        g.setAlpha(opacity)
-        g.draw(image, in: rect)
-      } else if opacity > 0 {
-        g.setAlpha(opacity)
-        if opacity < 1 { g.beginTransparencyLayer(auxiliaryInfo: nil) }
-        EditorialPaint.draw(spec, title: c.text, accent: c.color, in: rect, progress: progress, context: g)
-        if opacity < 1 { g.endTransparencyLayer() }
-      }
+      paintEditorial(c, spec: spec, frame: sample, in: g)
     } else if let chart = c.chart, c.kind == .chart {
       let w = c.w * W, h = c.h * H
       paintChart(c, spec: chart, progress: chart.progress(at: sample, in: c),
@@ -917,6 +941,67 @@ final class FramePainter {
       g.draw(image, in: artworkBounds(c, size: size, style: project.captionStyle))
     }
     g.restoreGState()
+  }
+
+  private func paintEditorial(
+    _ clip: Clip, spec: EditorialSpec, frame: Int, in g: CGContext, decorations: Bool = true
+  ) {
+    let rect = artworkBounds(clip, size: size, style: nil)
+    let scroll = spec.scrollingSettings
+    let animated = scroll != nil || spec.style.isAnimatedPattern
+    let progress = animated ? 1 : spec.progress(frame: frame, clip: clip)
+    let opacity = decorations ? clip.opacity * (animated ? 1 : spec.exitOpacity(frame: frame, clip: clip)) : 1
+    guard opacity > 0 else { return }
+    let waiting = progress == 0 && spec.activeMetricReveal != nil
+    let base = !animated && (progress >= 1 || waiting)
+      ? image(for: clip, at: frame, waitingForReveal: waiting) : nil
+    let (filters, stable) = sampledFilters(clip, at: frame)
+    let overlays = decorations && filters.contains { $0.look == .camera || $0.look == .vhs }
+
+    func drawGraphic(in context: CGContext, rect: CGRect) {
+      if let scroll {
+        let unit = min(size.width, size.height) / 1080
+        scrollingLayout(for: clip, settings: scroll, width: rect.width, unit: unit)
+          .draw(scroll, frame: frame - clip.start, in: rect, unit: unit, context: context)
+      } else {
+        EditorialPaint.draw(spec, title: clip.text, accent: clip.color, in: rect, progress: progress,
+                            frame: frame - clip.start, context: context)
+      }
+    }
+
+    var source = base
+    if source == nil && filters.contains(where: { $0.look != .camera }) {
+      let w = max(2, Int(rect.width.rounded())), h = max(2, Int(rect.height.rounded()))
+      if let surface = bitmap(w, h) {
+        surface.scaleBy(x: CGFloat(w) / rect.width, y: CGFloat(h) / rect.height)
+        drawGraphic(in: surface, rect: CGRect(origin: .zero, size: rect.size))
+        source = surface.makeImage()
+      }
+    }
+
+    g.setAlpha(opacity)
+    let layered = overlays || (source == nil && opacity < 1)
+    if layered { g.beginTransparencyLayer(auxiliaryInfo: nil) }
+    if let source {
+      let image = filteredImage(source, clipID: clip.id, filters: filters,
+                                cacheable: decorations && base != nil && progress >= 1 && stable,
+                                variant: spec.textureVariant(at: frame - clip.start))
+      g.draw(image, in: rect)
+    } else {
+      drawGraphic(in: g, rect: rect)
+    }
+    if overlays {
+      g.saveGState()
+      g.scaleBy(x: 1, y: -1)
+      g.clip(to: rect)
+      for filter in filters {
+        // Keep scan lines on the graphic's matte, including after a color key.
+        g.setBlendMode(filter.look == .vhs ? .sourceAtop : .normal)
+        FootageLook.drawOverlay(filter.look, amount: filter.amount, in: g, rect: rect, frame: frame - clip.start)
+      }
+      g.restoreGState()
+    }
+    if layered { g.endTransparencyLayer() }
   }
 
   private func paintChart(_ c: Clip, spec: ChartSpec, progress: Double, frame: CGRect, in g: CGContext) {
@@ -946,7 +1031,7 @@ final class FramePainter {
     layout.draw(in: frame, progress: progress, context: g)
   }
 
-  func backgroundKeyPreview(_ clip: Clip, picture: Picture, frame: Int, filterIndex: Int) -> CGImage? {
+  func backgroundKeyPreview(_ clip: Clip, picture: Picture? = nil, frame: Int, filterIndex: Int) -> CGImage? {
     let stack = clip.filters
     guard stack.indices.contains(filterIndex), stack[filterIndex].look == .backgroundKey,
       let g = bitmap(Int(size.width), Int(size.height)) else { return nil }
@@ -954,29 +1039,29 @@ final class FramePainter {
     input.filters = Array(stack.prefix(filterIndex))
     input.opacity = 1
     prepareCanvas(g)
-    paintFootage(input, picture: picture, frame: frame, in: g, decorations: false)
+    if input.kind == .editorial, let spec = input.editorial {
+      let sample = bound(frame, input.start, input.end - 1)
+      let placement = input.placement(at: sample, canvas: size, audioLevel: audioMotionLevel(for: input, at: sample))
+      g.concatenate(placement.transform(degrees: input.angle))
+      g.scaleBy(x: 1, y: -1)
+      paintEditorial(input, spec: spec, frame: sample, in: g, decorations: false)
+    } else if let picture {
+      paintFootage(input, picture: picture, frame: frame, in: g, decorations: false)
+    } else { return nil }
     return g.makeImage()
   }
 
   private func paintFootage(_ c: Clip, picture p: Picture, frame: Int, in g: CGContext, decorations: Bool = true) {
     g.saveGState()
     defer { g.restoreGState() }
-    var cacheable = decorations
-    let filters = c.filters.map { filter in
-      var current = filter
-      current.amount = c.filterIntensity(filter, at: frame)
-      if filter.look != .camera && current.amount != filter.amount { cacheable = false }
-      return current
-    }
-    let im = footage(p, clip: c, filters: filters, cacheable: cacheable)
+    let (filters, stable) = sampledFilters(c, at: frame)
+    let im = filteredImage(p.image, clipID: c.id, filters: filters, cacheable: decorations && p.still && stable)
     let src = CGRect(x: 0, y: 0, width: im.width, height: im.height)
     let oriented = src.applying(p.transform)
     let layout = VisualGeometry(clip: c, canvas: size, aspect: oriented.width / oriented.height)
     let placement = c.placement(at: frame, canvas: size, geometry: layout,
                                 audioLevel: audioMotionLevel(for: c, at: frame))
-    g.translateBy(x: placement.center.x, y: placement.center.y)
-    g.rotate(by: c.angle * .pi / 180)
-    g.scaleBy(x: placement.scale, y: placement.scale)
+    g.concatenate(placement.transform(degrees: c.angle))
     g.setAlpha(c.opacity)
     if let inset = c.pictureInset {
       g.addPath(inset.shape.path(layout.visible))

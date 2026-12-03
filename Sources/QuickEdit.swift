@@ -133,13 +133,18 @@ extension Clip {
 }
 
 enum EditorialStyle: String, Codable, CaseIterable {
-  case chapter, metric, cards
+  case chapter, metric, cards, stripes, pattern, scrollingText
+
+  var isAnimatedPattern: Bool { self == .stripes || self == .pattern }
 
   var title: String {
     switch self {
     case .chapter: return L("章节标题")
     case .metric: return L("动态大数字")
     case .cards: return L("三卡并列")
+    case .stripes: return L("彩色条带")
+    case .pattern: return L("满屏图案旋转")
+    case .scrollingText: return L("滚动文字")
     }
   }
   var icon: String {
@@ -147,6 +152,9 @@ enum EditorialStyle: String, Codable, CaseIterable {
     case .chapter: return "text.aligncenter"
     case .metric: return "number"
     case .cards: return "rectangle.split.3x1"
+    case .stripes: return "line.diagonal"
+    case .pattern: return "sparkle"
+    case .scrollingText: return "text.alignleft"
     }
   }
 
@@ -157,6 +165,19 @@ enum EditorialStyle: String, Codable, CaseIterable {
     clip.w = 1
     clip.h = 1
     clip.color = self == .chapter ? "#FFDEA0" : "#BDE8D1"
+    if self == .stripes {
+      clip.color = "#FFFFFF"
+      clip.editorial?.stripes = EditorialStripes()
+    }
+    if self == .pattern { clip.editorial?.pattern = EditorialPattern() }
+    if self == .scrollingText {
+      clip.length = min(maxFrames - frame, 180)
+      clip.text = L("在这里输入滚动文字")
+      clip.color = "#FFFFFF"
+      clip.y = EditorialScroller.bandPosition
+      clip.h = EditorialScroller.bandHeight
+      clip.editorial?.scroller = EditorialScroller()
+    }
     return clip
   }
 }
@@ -285,6 +306,12 @@ struct EditorialSpec: Codable, Equatable {
   var cardsAppearance: EditorialCardsAppearance?
   var metricAppearance: EditorialMetricAppearance?
   var metricReveal: MetricReveal?
+  var stripes: EditorialStripes?
+  var stripeSettings: EditorialStripes? { style == .stripes ? stripes ?? EditorialStripes() : nil }
+  var pattern: EditorialPattern?
+  var patternSettings: EditorialPattern? { style == .pattern ? pattern ?? EditorialPattern() : nil }
+  var scroller: EditorialScroller?
+  var scrollingSettings: EditorialScroller? { style == .scrollingText ? scroller ?? EditorialScroller() : nil }
   var activeMetricReveal: MetricReveal? {
     guard style == .metric, let metricReveal, metricReveal.enabled else { return nil }
     return metricReveal
@@ -297,6 +324,7 @@ struct EditorialSpec: Codable, Equatable {
       && (0...1).contains(scrim) && cards.count == 3
       && (0...maxFrames).contains(exitFrames ?? 0)
       && cardsAppearance?.valid != false && metricAppearance?.valid != false && metricReveal?.valid != false
+      && stripes?.valid != false && pattern?.valid != false && scroller?.valid != false
       && cards.allSatisfy { ($0.picture?.count ?? 0) <= EditorialCard.maximumPictureBytes }
   }
 
@@ -329,9 +357,23 @@ struct EditorialSpec: Codable, Equatable {
     metricReveal?.enabled = enabled
   }
 
-  mutating func shiftReveal(by frames: Int) {
+  func textureVariant(at frame: Int) -> Int { 0 }
+
+  mutating func trimStart(by frames: Int) {
     if let offset = metricReveal?.offsetFrames {
-      metricReveal?.offsetFrames = bound(offset + frames, -maxFrames, maxFrames)
+      metricReveal?.offsetFrames = bound(offset - frames, -maxFrames, maxFrames)
+    }
+    if var settings = stripeSettings {
+      settings.phaseFrames = bound(settings.phaseFrames + frames, -maxFrames, maxFrames)
+      stripes = settings
+    }
+    if var settings = patternSettings {
+      settings.phaseFrames = bound(settings.phaseFrames + frames, -maxFrames, maxFrames)
+      pattern = settings
+    }
+    if var settings = scrollingSettings {
+      settings.phaseFrames = bound(settings.phaseFrames + frames, -maxFrames, maxFrames)
+      scroller = settings
     }
   }
 

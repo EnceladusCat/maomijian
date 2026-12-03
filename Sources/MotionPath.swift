@@ -79,12 +79,39 @@ struct MotionPath: Codable, Equatable {
   }
 }
 
+struct LinearMotion: Codable, Equatable {
+  static let distanceRange = -1.0...1.0
+  var x = 0.25
+  var y = 0.0
+  private(set) var origin: CGPoint?
+
+  var valid: Bool {
+    let limit = Double(maxFrames)
+    return Self.distanceRange.contains(x) && Self.distanceRange.contains(y)
+      && origin.map { abs($0.x) <= limit && abs($0.y) <= limit } != false
+  }
+
+  func offset(at progress: Double) -> CGPoint {
+    let start = origin ?? .zero
+    return CGPoint(x: start.x + x * progress, y: start.y + y * progress)
+  }
+
+  func portion(from first: Double, through last: Double) -> Self {
+    LinearMotion(x: x * (last - first), y: y * (last - first), origin: offset(at: first))
+  }
+}
+
 extension Clip {
   func pathProgress(at frame: Int) -> Double {
     length <= 1 ? 0 : bound(Double(frame - start) / Double(length - 1), 0, 1)
   }
 
-  func pathMotion(in range: Range<Int>) -> MotionPath? {
-    motionPath?.portion(from: pathProgress(at: range.lowerBound), through: pathProgress(at: range.upperBound - 1))
+  mutating func trimTravel(from original: Clip, to range: Range<Int>) {
+    let first = original.pathProgress(at: range.lowerBound)
+    let last = original.pathProgress(at: range.upperBound - 1)
+    motionPath = original.motionPath?.portion(from: first, through: last)
+    if original.motion == .linearMove {
+      linearMotion = (original.linearMotion ?? LinearMotion()).portion(from: first, through: last)
+    }
   }
 }

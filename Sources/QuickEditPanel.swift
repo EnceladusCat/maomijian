@@ -27,6 +27,11 @@ struct QuickEditPanel: View {
              detail: switchesMetric ? L("将所选数字改成揭晓样式") : L("数字与比例条一起亮起"),
              appliesToSelection: switchesMetric) { editor.useQuickMetricStyle(reveal: true) }
         item(.cards, EditorialStyle.cards.title, detail: L("逐卡编辑说明和配图")) { editor.addEditorial(.cards) }
+        item(.stripes, EditorialStyle.stripes.title, detail: L("直线滚动或径向旋转")) { editor.addEditorial(.stripes) }
+        item(.pattern, EditorialStyle.pattern.title, detail: L("预设图形或自定义图片")) { editor.addEditorial(.pattern) }
+        item(.scrollingText, EditorialStyle.scrollingText.title, detail: L("横向跑马灯或纵向滚动")) {
+          editor.addEditorial(.scrollingText)
+        }
       }.padding(10)
     }
   }
@@ -49,7 +54,7 @@ struct QuickEditPanel: View {
 }
 
 private struct QuickPreview: View {
-  enum Style { case inset, story, chapter, metric, reveal, cards }
+  enum Style { case inset, story, chapter, metric, reveal, cards, stripes, pattern, scrollingText }
   let style: Style
 
   var body: some View {
@@ -88,6 +93,29 @@ private struct QuickPreview: View {
             RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.7)).frame(width: 10, height: 16)
           }
         }
+      case .stripes:
+        SwiftUI.Canvas { drawing, size in
+          drawing.withCGContext { g in
+            g.translateBy(x: 0, y: size.height)
+            g.scaleBy(x: 1, y: -1)
+            StripePaint.draw(EditorialStripes(), color: "#FFFFFF", in: CGRect(origin: .zero, size: size),
+                             frame: 3, context: g)
+          }
+        }.clipShape(RoundedRectangle(cornerRadius: 5))
+      case .pattern:
+        SwiftUI.Canvas { drawing, size in
+          drawing.withCGContext { g in
+            g.translateBy(x: 0, y: size.height)
+            g.scaleBy(x: 1, y: -1)
+            PatternPaint.draw(EditorialPattern(density: 3), color: "#BDE8D1",
+                              in: CGRect(origin: .zero, size: size), frame: 0, context: g)
+          }
+        }.clipShape(RoundedRectangle(cornerRadius: 5))
+      case .scrollingText:
+        Image(systemName: "text.alignleft")
+          .font(.system(size: 13, weight: .semibold)).foregroundStyle(UI.mint).offset(x: -7)
+        Image(systemName: "arrow.left")
+          .font(.system(size: 9, weight: .bold)).foregroundStyle(UI.muted).offset(x: 12)
       }
     }
   }

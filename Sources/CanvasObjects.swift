@@ -24,7 +24,8 @@ struct CanvasObject {
     }
     let layout = clip.kind == .video ? VisualGeometry(clip: clip, canvas: canvas,
       aspect: mediaSize.map { $0.width / $0.height } ?? canvas.width / canvas.height) : nil
-    let placement = clip.placement(at: frame, canvas: canvas, geometry: layout, audioLevel: audioLevel)
+    let placement = clip.placement(at: frame, canvas: canvas, geometry: layout, captionStyle: style,
+                                   audioLevel: audioLevel)
     if let layout {
       path = (clip.pictureInset?.shape ?? .rectangle).path(layout.visible)
     } else {
@@ -33,9 +34,8 @@ struct CanvasObject {
       path = clip.kind == .ellipse ? CGPath(ellipseIn: visible, transform: nil)
         : CGPath(rect: visible, transform: nil)
     }
-    transform = CGAffineTransform(translationX: placement.center.x, y: placement.center.y)
-      .rotated(by: clip.angle * .pi / 180).scaledBy(x: placement.scale, y: placement.scale)
-    moveScale = placement.anchorsToCanvas ? placement.scale : 1
+    transform = placement.transform(degrees: clip.angle)
+    moveScale = placement.anchorsToCanvas ? placement.scaleX : 1
   }
 
   func contains(_ point: CGPoint) -> Bool {

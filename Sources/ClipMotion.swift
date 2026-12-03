@@ -2,19 +2,53 @@ import CoreGraphics
 
 struct ClipPlacement {
   let center: CGPoint
-  let scale: CGFloat
-  let anchorsToCanvas: Bool
+  var scaleX: CGFloat = 1
+  var scaleY: CGFloat = 1
+  var anchorY: CGFloat = 0
+  var anchorsToCanvas = false
+
+  func transform(degrees: Double) -> CGAffineTransform {
+    CGAffineTransform(translationX: center.x, y: center.y)
+      .rotated(by: degrees * .pi / 180).translatedBy(x: 0, y: anchorY)
+      .scaledBy(x: scaleX, y: scaleY).translatedBy(x: 0, y: -anchorY)
+  }
+}
+
+private enum Bounce {
+  static let poses: [(time: Double, stretch: Double)] = [
+    (0, 0), (0.22, -0.34), (0.46, 0.30), (0.67, -0.12), (0.84, 0.045), (1, 0),
+  ]
+
+  static func stretch(at progress: Double) -> Double {
+    guard let next = poses.firstIndex(where: { $0.time > progress }), next > 0 else { return 0 }
+    let before = poses[next - 1], after = poses[next]
+    let t = (progress - before.time) / (after.time - before.time)
+    return before.stretch + (after.stretch - before.stretch) * t * t * (3 - 2 * t)
+  }
 }
 
 extension Clip {
   func placement(
-    at frame: Int, canvas: CGSize, geometry: VisualGeometry? = nil, audioLevel: Double = 0
+    at frame: Int, canvas: CGSize, geometry: VisualGeometry? = nil, captionStyle: CaptionStyle? = nil,
+    audioLevel: Double = 0
   ) -> ClipPlacement {
     let position = CGPoint(x: x * canvas.width, y: y * canvas.height)
     let offset = motionOffset(at: frame, size: canvas)
+    let center = CGPoint(x: position.x + offset.x, y: position.y + offset.y)
+    if motion == .bounce, length > 2, bounceAmount > 0 {
+      let cycle = max(4, motionFrames)
+      let age = max(0, frame - start)
+      let progress = motionContinuous == true ? Double(age % cycle) / Double(cycle)
+        : min(1, Double(age) / Double(min(cycle, length - 1)))
+      let stretch = Bounce.stretch(at: progress) * bounceAmount
+      guard stretch != 0 else { return ClipPlacement(center: center) }
+      // Draw the squash and stretch around the lower edge instead of the center.
+      let bottom = geometry?.visible.maxY ?? -artworkBounds(self, size: canvas, style: captionStyle).minY
+      let width = stretchesBounceWidth ? 1 - 0.26 * stretch : 1
+      return ClipPlacement(center: center, scaleX: width, scaleY: 1 + stretch, anchorY: bottom)
+    }
     guard motion == .audioPulse || (motion.isZoom && length > 1) else {
-      return ClipPlacement(center: CGPoint(x: position.x + offset.x, y: position.y + offset.y),
-                           scale: 1, anchorsToCanvas: false)
+      return ClipPlacement(center: center)
     }
     let target = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
     let minimum = geometry.flatMap { $0.minimumCoverScale(center: target, at: position, degrees: angle, canvas: canvas) }
@@ -43,26 +77,29 @@ extension Clip {
     return ClipPlacement(
       center: CGPoint(x: pivot.x + (position.x - pivot.x) * scale + offset.x,
                       y: pivot.y + (position.y - pivot.y) * scale + offset.y),
-      scale: scale, anchorsToCanvas: minimum != nil)
+      scaleX: scale, scaleY: scale, anchorsToCanvas: minimum != nil)
   }
 
   func resizedFromCorner(
     _ index: Int, by translation: CGSize, canvas: CGSize, aspect: Double, frame: Int, audioLevel: Double = 0
   ) -> Clip {
     let geometry = VisualGeometry(clip: self, canvas: canvas, aspect: aspect)
-    let scaleAtFrame = placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel).scale
+    let placement = placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)
     let corners = VisualGeometry.corners(geometry.visible)
     let point = corners[index]
     let fixed = corners[3 - index]
     let rotation = angle * .pi / 180
     let move = CGPoint(x: translation.width, y: translation.height)
       .applying(CGAffineTransform(rotationAngle: -rotation))
-    let dx = point.x - fixed.x
-    let dy = point.y - fixed.y
-    let projection = 1 + (move.x * dx + move.y * dy) / (max(1, dx * dx + dy * dy) * scaleAtFrame)
+    let dx = (point.x - fixed.x) * placement.scaleX
+    let dy = (point.y - fixed.y) * placement.scaleY
+    let projection = 1 + (move.x * dx + move.y * dy) / max(1, dx * dx + dy * dy)
     let scale = bound(displayScale * projection, 0.05, 8)
     let ratio = scale / displayScale
-    let shift = CGPoint(x: fixed.x * (1 - ratio), y: fixed.y * (1 - ratio))
+    let foot = motion == .bounce
+      ? CGPoint(x: fixed.x * placement.scaleX, y: placement.anchorY + (fixed.y - placement.anchorY) * placement.scaleY)
+      : fixed
+    let shift = CGPoint(x: foot.x * (1 - ratio), y: foot.y * (1 - ratio))
       .applying(CGAffineTransform(rotationAngle: rotation))
     var updated = self
     updated.visualScale = scale

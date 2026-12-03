@@ -44,7 +44,13 @@ struct EditorialControls: View {
   private var reveal: MetricReveal? { spec.activeMetricReveal }
 
   var body: some View {
-    if spec.style == .chapter {
+    if let stripes = spec.stripeSettings {
+      stripeControls(stripes)
+    } else if let pattern = spec.patternSettings {
+      EditorialPatternControls(editor: editor, clip: clip, pattern: pattern)
+    } else if let settings = spec.scrollingSettings {
+      ScrollingTextControls(editor: editor, clip: clip, settings: settings)
+    } else if spec.style == .chapter {
       heading
       subtitle
       scrim
@@ -58,6 +64,37 @@ struct EditorialControls: View {
       }
     }
     Divider()
+  }
+
+  @ViewBuilder private func stripeControls(_ stripes: EditorialStripes) -> some View {
+    PanelSegments(title: L("条带形态"), options: StripePattern.allCases, selection: Binding(
+      get: { stripes.pattern }, set: { value in editStripes { $0.pattern = value } }
+    ), tint: UI.mint) { $0.title }
+    if stripes.pattern == .linear {
+      NumberRow(label: L("移动方向"), value: stripes.direction, range: 0...360, unit: "°") { value in
+        editStripes { $0.direction = value }
+      }.help(L("0° 向右，90° 向下。"))
+    } else {
+      PanelSegments(title: L("旋转方向"), options: [true, false], selection: Binding(
+        get: { stripes.clockwise }, set: { value in editStripes { $0.clockwise = value } }
+      ), tint: UI.mint) { $0 ? L("顺时针") : L("逆时针") }
+    }
+    NumberRow(label: L("移动速度"), value: stripes.speed, range: EditorialStripes.speedRange,
+              unit: L("条/秒"), precision: 1) { value in editStripes { $0.speed = value } }
+      .help(L("设为 0 时保持静止。"))
+    let density = EditorialStripes.densityRange
+    NumberRow(label: L("条带密度"), value: Double(stripes.density),
+              range: Double(density.lowerBound)...Double(density.upperBound), unit: L("条")) { value in
+      editStripes { $0.density = Int(value.rounded()) }
+    }
+    let width = EditorialStripes.widthRange
+    NumberRow(label: L("条带宽度"), value: stripes.width * 100,
+              range: (width.lowerBound * 100)...(width.upperBound * 100), unit: "%") { value in
+      editStripes { $0.width = value / 100 }
+    }
+    ProjectColorPicker(title: L("条带颜色"), hex: clip.color) { color in editor.edit(clip.id) { $0.color = color } }
+    ProjectColorPicker(title: L("条带底色"), hex: stripes.background) { value in editStripes { $0.background = value } }
+    Button(L("试播动画")) { editor.previewMotion([clip]) }.buttonStyle(QuietButton())
   }
 
   private var heading: some View {
@@ -232,11 +269,167 @@ struct EditorialControls: View {
     }
   }
 
+  private func editStripes(_ action: (inout EditorialStripes) -> Void) {
+    update {
+      guard var style = $0.stripeSettings else { return }
+      action(&style)
+      $0.stripes = style
+    }
+  }
+
   private func update(_ action: (inout EditorialSpec) -> Void) {
     editor.edit(clip.id) { clip in
       guard var spec = clip.editorial else { return }
       action(&spec)
       clip.editorial = spec
+    }
+  }
+}
+
+private struct ScrollingTextControls: View {
+  let editor: Editor
+  let clip: Clip
+  let settings: EditorialScroller
+
+  var body: some View {
+    SectionName(name: L("正文"))
+    Writing(value: clip.text) { text in editor.edit(clip.id) { $0.text = text } }
+    let directions = ScrollingDirection.allCases
+    MenuField(title: L("滚动方向"), choices: directions.map(\.title),
+              selectedIndex: directions.firstIndex(of: settings.direction) ?? 0) { index in
+      editor.edit(clip.id) { $0.setScrollingDirection(directions[index]) }
+    }.frame(height: 23)
+    NumberRow(label: L("滚动速度"), value: settings.speed, range: EditorialScroller.speedRange,
+              unit: L("像素/秒")) { value in edit { $0.speed = value } }
+      .help(L("速度以 1080 像素短边为基准，随画布大小缩放。"))
+    Toggle(L("循环滚动"), isOn: Binding(get: { settings.repeats }, set: { value in edit { $0.repeats = value } }))
+    Divider()
+    MenuField(title: L("字体"), choices: [settings.font.isEmpty ? L("系统字体") : settings.font],
+              selectedIndex: 0, loadChoices: { [L("系统字体")] + CaptionPanel.families }) { index in
+      edit { $0.font = index == 0 ? "" : CaptionPanel.families[index - 1] }
+    }.frame(height: 23)
+    NumberRow(label: L("字号"), value: settings.fontSize, range: 8...Double.infinity, unit: "px") { value in
+      edit { $0.fontSize = value }
+    }
+    Toggle(L("粗体"), isOn: Binding(get: { settings.bold }, set: { value in edit { $0.bold = value } }))
+    ProjectColorPicker(title: L("文字颜色"), hex: clip.color) { value in editor.edit(clip.id) { $0.color = value } }
+    ProjectColorPicker(title: L("背景颜色"), hex: settings.background) { value in edit { $0.background = value } }
+    NumberRow(label: L("背景不透明度"), value: settings.backgroundOpacity * 100, range: 0...100, unit: "%") { value in
+      edit { $0.backgroundOpacity = value / 100 }
+    }
+    Button(L("试播动画")) { editor.previewMotion([clip]) }.buttonStyle(QuietButton())
+  }
+
+  private func edit(_ update: (inout EditorialScroller) -> Void) {
+    editor.edit(clip.id) { clip in
+      guard var settings = clip.editorial?.scrollingSettings else { return }
+      update(&settings)
+      clip.editorial?.scroller = settings
+    }
+  }
+}
+
+private struct EditorialPatternControls: View {
+  let editor: Editor
+  let clip: Clip
+  let pattern: EditorialPattern
+
+  var body: some View {
+    let motifs = EditorialMotif.allCases
+    HStack {
+      Text(L("图案")).font(.system(size: 12)).foregroundStyle(UI.muted)
+      MenuField(title: L("图案"), choices: motifs.map(\.title),
+                selectedIndex: motifs.firstIndex(of: pattern.motif) ?? 0) { index in
+        let motif = motifs[index]
+        if motif == .custom && pattern.picture == nil { editor.choosePatternImage(for: clip.id) }
+        else { edit { $0.motif = motif } }
+      }.frame(height: 23)
+    }
+    if pattern.motif == .custom {
+      Button { editor.choosePatternImage(for: clip.id) } label: {
+        Label(L("更换图案…"), systemImage: "photo")
+      }.buttonStyle(QuietButton())
+    } else {
+      ProjectColorPicker(title: L("图案颜色"), hex: clip.color) { color in editor.edit(clip.id) { $0.color = color } }
+    }
+    ProjectColorPicker(title: L("图案底色"), hex: pattern.background) { color in edit { $0.background = color } }
+    let density = EditorialPattern.densityRange
+    NumberRow(label: L("图案密度"), value: Double(pattern.density),
+              range: Double(density.lowerBound)...Double(density.upperBound), unit: "") { value in
+      edit { $0.density = Int(value.rounded()) }
+    }
+    let size = EditorialPattern.sizeRange
+    NumberRow(label: L("图案大小"), value: pattern.size * 100,
+              range: (size.lowerBound * 100)...(size.upperBound * 100), unit: "%") { value in
+      edit { $0.size = value / 100 }
+    }
+    motionControls
+    Button(L("试播动画")) { editor.previewMotion([clip]) }.buttonStyle(QuietButton())
+  }
+
+  @ViewBuilder private var motionControls: some View {
+    SectionName(name: L("动画"))
+    Toggle(L("全局旋转"), isOn: Binding(get: { pattern.rotatesLayout }, set: { enabled in
+      edit { $0.globalRotation = enabled }
+    }))
+    if pattern.rotatesLayout {
+      rotation(direction: L("全局旋转方向"), speed: L("全局转速"), rpm: pattern.rpm, clockwise: Binding(
+        get: { pattern.clockwise }, set: { value in edit { $0.clockwise = value } }
+      )) { value in edit { $0.rpm = value } }
+    }
+    Toggle(L("单个图案自转"), isOn: Binding(get: { pattern.selfRotation?.enabled == true }, set: { enabled in
+      editSpin { $0.enabled = enabled }
+    }))
+    if let spin = pattern.selfRotation, spin.enabled {
+      rotation(direction: L("图案自转方向"), speed: L("自转转速"), rpm: spin.rpm, clockwise: Binding(
+        get: { spin.clockwise }, set: { value in editSpin { $0.clockwise = value } }
+      )) { value in editSpin { $0.rpm = value } }
+    }
+    Toggle(L("全局移动"), isOn: Binding(get: { pattern.movement?.enabled == true }, set: { enabled in
+      editMovement { $0.enabled = enabled }
+    }))
+    if let move = pattern.movement, move.enabled {
+      NumberRow(label: L("移动方向"), value: move.direction, range: 0...360, unit: "°") { value in
+        editMovement { $0.direction = value }
+      }.help(L("0° 向右，90° 向下。"))
+      let speed = PatternMovement.speedRange
+      NumberRow(label: L("移动速度"), value: move.speed * 100,
+                range: (speed.lowerBound * 100)...(speed.upperBound * 100), unit: L("%/秒")) { value in
+        editMovement { $0.speed = value / 100 }
+      }.help(L("每秒移动的距离占图案区域短边的百分比。"))
+    }
+  }
+
+  @ViewBuilder private func rotation(direction: String, speed: String, rpm: Double,
+                                     clockwise: Binding<Bool>, update: @escaping (Double) -> Void) -> some View {
+    PanelSegments(title: direction, options: [true, false], selection: clockwise, tint: UI.mint) {
+      $0 ? L("顺时针") : L("逆时针")
+    }
+    NumberRow(label: speed, value: rpm, range: EditorialPattern.rpmRange,
+              unit: L("转/分"), precision: 1, done: update)
+  }
+
+  private func editSpin(_ update: (inout PatternSpin) -> Void) {
+    edit {
+      var spin = $0.selfRotation ?? PatternSpin()
+      update(&spin)
+      $0.selfRotation = spin
+    }
+  }
+
+  private func editMovement(_ update: (inout PatternMovement) -> Void) {
+    edit {
+      var movement = $0.movement ?? PatternMovement()
+      update(&movement)
+      $0.movement = movement
+    }
+  }
+
+  private func edit(_ update: (inout EditorialPattern) -> Void) {
+    editor.edit(clip.id) { current in
+      guard var pattern = current.editorial?.patternSettings else { return }
+      update(&pattern)
+      current.editorial?.pattern = pattern
     }
   }
 }

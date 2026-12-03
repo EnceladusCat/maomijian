@@ -107,7 +107,8 @@ struct ClipLane: NSViewRepresentable {
               from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
           }
           if box.width > labelX + 25 {
-            let title = p.hasAudio && k == .video ? p.name + L(" · 含音频") : p.name
+            let title = p.hasAudio && k == .video ? p.name + L(" · 含音频")
+              : p.clip.audioLoop != nil ? p.name + L(" · 循环") : p.name
             (title as NSString).draw(
               in: NSRect(x: box.minX + labelX, y: 7, width: box.width - labelX - 5, height: 15),
               withAttributes: Self.label)
@@ -146,12 +147,11 @@ struct ClipLane: NSViewRepresentable {
       guard right > left else { return }
       let sourceLeft = pressed?.id == clip.id && edge != 0
         ? (Double(clip.start) - layout.first) * layout.per : full.minX
-      let rate = clip.effectiveRate / layout.per
       let center = full.maxY - 8
       let bars = NSBezierPath()
       for x in stride(from: left, to: right, by: 2) {
-        let start = clip.sourceIn + (x - sourceLeft) * rate
-        let peak = wave.peak(from: start, to: start + 2 * rate)
+        let lower = (x - sourceLeft) / layout.per
+        let peak = wave.peak(for: clip, from: lower, to: lower + 2 / layout.per)
         let height = max(0.5, sqrt(peak) * 7)
         bars.move(to: CGPoint(x: x, y: center - height))
         bars.line(to: CGPoint(x: x, y: center + height))
@@ -179,7 +179,8 @@ struct ClipLane: NSViewRepresentable {
         button.setAccessibilityFrame(window.convertToScreen(convert(box, to: nil)))
         let audio = p.hasAudio ? (p.clip.volume == 0 ? L("，已静音") : L("，含音频")) : ""
         let group = p.clip.groupID == nil ? "" : L("，已编组")
-        button.setAccessibilityLabel(p.name + "  " + tc(p.clip.start) + " – " + tc(p.clip.end) + audio + group)
+        let loop = p.clip.audioLoop == nil ? "" : L("，循环")
+        button.setAccessibilityLabel(p.name + "  " + tc(p.clip.start) + " – " + tc(p.clip.end) + audio + group + loop)
         button.setAccessibilityValue(d.selection.contains(p.clip.id) ? L("已选") : "")
         button.select = { [weak editor] in
           editor?.selected = p.clip.id

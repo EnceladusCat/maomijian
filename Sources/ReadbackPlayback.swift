@@ -156,7 +156,7 @@ final class ReadbackPlayback {
       inputs.append(Input(clip: clip, map: map, source: source))
     }
     func decode(_ input: Input) -> Picture? {
-      input.source.picture(at: sourceTime(input.clip.sourceFrame(at: frame)),
+      input.source.picture(at: sourceTime(input.map.sourceFrame(of: input.clip, at: frame)),
         map: input.map, size: painter.size, scaler: scaler, scrubbing: scrubbing)
     }
     if scrubbing && (2...4).contains(inputs.count) {

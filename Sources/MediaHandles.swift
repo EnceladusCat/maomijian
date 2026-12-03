@@ -22,14 +22,14 @@ struct MediaHandles: View {
     let box = geometry.visible
     let placement = edit.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)
     let pivot = placement.center
-    let scale = placement.scale
     let degrees = edit.angle
+    let transform = placement.transform(degrees: degrees)
 
     ZStack(alignment: .topLeading) {
       if cropping {
         Path { path in
           let vertices = VisualGeometry.corners(geometry.full)
-          path.addLines([0, 1, 3, 2].map { placed(vertices[$0], pivot: pivot, angle: degrees, scale: scale) })
+          path.addLines([0, 1, 3, 2].map { vertices[$0].applying(transform) })
           path.closeSubpath()
         }.stroke(.white.opacity(0.38), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
           .allowsHitTesting(false)
@@ -37,9 +37,9 @@ struct MediaHandles: View {
       InsetSelectionOutline(shape: edit.pictureInset?.shape)
         .stroke(cropping ? .white : UI.accent, lineWidth: 1.3)
         .background(.white.opacity(0.001)).contentShape(Rectangle())
-        .frame(width: box.width * scale, height: box.height * scale)
+        .frame(width: box.width * placement.scaleX, height: box.height * placement.scaleY)
         .rotationEffect(.degrees(degrees))
-        .position(placed(CGPoint(x: box.midX, y: box.midY), pivot: pivot, angle: degrees, scale: scale))
+        .position(CGPoint(x: box.midX, y: box.midY).applying(transform))
         .allowsHitTesting(!cropping)
         .gesture(
           DragGesture(minimumDistance: 2, coordinateSpace: coordinate)
@@ -63,7 +63,7 @@ struct MediaHandles: View {
           .overlay(Rectangle().strokeBorder(UI.deep, lineWidth: 1))
           .frame(width: 9, height: 9)
           .frame(width: 22, height: 22).contentShape(Rectangle())
-          .position(placed(point, pivot: pivot, angle: degrees, scale: scale))
+          .position(point.applying(transform))
           .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: coordinate)
               .onChanged { value in
@@ -80,7 +80,7 @@ struct MediaHandles: View {
         Image(systemName: "arrow.clockwise")
           .font(.system(size: 11, weight: .bold)).foregroundStyle(UI.deep)
           .frame(width: 22, height: 22).background(UI.accent, in: Circle())
-          .contentShape(Circle()).position(placed(knob, pivot: pivot, angle: degrees, scale: scale))
+          .contentShape(Circle()).position(knob.applying(transform))
           .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: coordinate)
               .onChanged { value in
@@ -110,10 +110,6 @@ struct MediaHandles: View {
   private func rotate(_ p: CGPoint, degrees: Double) -> CGPoint {
     p.applying(CGAffineTransform(rotationAngle: degrees * .pi / 180))
   }
-  private func placed(_ p: CGPoint, pivot: CGPoint, angle: Double, scale: CGFloat) -> CGPoint {
-    let local = rotate(p, degrees: angle)
-    return CGPoint(x: pivot.x + local.x * scale, y: pivot.y + local.y * scale)
-  }
   private func resized(index: Int, translation: CGSize) -> Clip {
     if cropping { return resizedCrop(index: index, translation: translation) }
     return clip.resizedFromCorner(index, by: translation, canvas: canvas, aspect: aspect, frame: frame,
@@ -121,10 +117,12 @@ struct MediaHandles: View {
   }
   private func resizedCrop(index: Int, translation: CGSize) -> Clip {
     let geometry = VisualGeometry(clip: clip, canvas: canvas, aspect: aspect)
-    let scaleAtFrame = clip.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel).scale
+    let placement = clip.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)
     let move = rotate(CGPoint(x: translation.width, y: translation.height), degrees: -clip.angle)
-    let dx = move.x / (geometry.full.width * scaleAtFrame)
-    let dy = move.y / (geometry.full.height * scaleAtFrame)
+    let dx = move.x / (geometry.full.width * placement.scaleX)
+    let dy = move.y / (geometry.full.height * placement.scaleY)
+    // For ordinary footage the visible bottom edge is also the bounce anchor.
+    let bottom = clip.motion == .bounce && clip.pictureInset == nil ? move.y / geometry.full.height : dy
     var crop = clip.sourceCrop ?? SourceCrop()
     let edges = [[0, 2], [1, 2], [0, 3], [1, 3], [0], [1], [2], [3]][index]
     for edge in edges {
@@ -132,7 +130,7 @@ struct MediaHandles: View {
       case 0: crop.left = bound(crop.left + dx, 0, 0.98 - crop.right)
       case 1: crop.right = bound(crop.right - dx, 0, 0.98 - crop.left)
       case 2: crop.top = bound(crop.top + dy, 0, 0.98 - crop.bottom)
-      default: crop.bottom = bound(crop.bottom - dy, 0, 0.98 - crop.top)
+      default: crop.bottom = bound(crop.bottom - bottom, 0, 0.98 - crop.top)
       }
     }
     var updated = clip

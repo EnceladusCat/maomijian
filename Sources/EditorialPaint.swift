@@ -3,7 +3,15 @@ import CoreText
 
 enum EditorialPaint {
   static func draw(_ spec: EditorialSpec, title: String, accent: String, in rect: CGRect,
-                   progress: Double, context g: CGContext) {
+                   progress: Double, frame: Int = 0, context g: CGContext) {
+    if let stripes = spec.stripeSettings {
+      StripePaint.draw(stripes, color: accent, in: rect, frame: frame, context: g)
+      return
+    }
+    if let pattern = spec.patternSettings {
+      PatternPaint.draw(pattern, color: accent, in: rect, frame: frame, context: g)
+      return
+    }
     let reveal = spec.activeMetricReveal
     let fade = reveal == nil ? min(1, progress * 2.1) : 1
     guard fade > 0 else { return }
@@ -57,7 +65,7 @@ enum EditorialPaint {
       CTLineDraw(number, g)
       label(spec.subtitle, at: CGPoint(x: x, y: baseline - 33), width: contentWidth, size: 16,
             color: ink("#B8C5DA", fade), context: g)
-    case .cards:
+    case .cards, .stripes, .pattern, .scrollingText:
       break
     }
     g.restoreGState()

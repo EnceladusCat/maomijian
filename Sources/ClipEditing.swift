@@ -118,9 +118,12 @@ extension Clip {
       motionContinuous = source.motionContinuous
       shakeAmplitude = source.shakeAmplitude
       shakeFrequency = source.shakeFrequency
+      bounceStrength = source.bounceStrength
+      bounceHorizontalStretch = source.bounceHorizontalStretch
       motionZoom = source.motionZoom
       audioMotion = source.audioMotion
       motionPath = source.motionPath
+      linearMotion = source.linearMotion
       slideFrames = source.slideFrames
     }
     if kind == .video && source.kind == .video {
@@ -129,13 +132,25 @@ extension Clip {
       visualBorder = source.visualBorder
       pictureInset = originalInset
       if let shape = source.pictureInset?.shape { pictureInset?.shape = shape }
-      filters = source.filters
     }
+    if kind.supportsFilters && source.kind.supportsFilters { filters = source.filters }
     if hasTypography && source.hasTypography { textAppearance = source.textAppearance }
     if kind == .text && source.kind == .text { textAnimation = source.textAnimation }
     if kind == .chart && source.kind == .chart {
       chartAppearance = source.chartAppearance
       if let frames = source.chart?.entryFrames { chart?.entryFrames = frames }
+    }
+    if editorial?.style == .stripes, var stripes = source.editorial?.stripeSettings {
+      stripes.phaseFrames = editorial?.stripes?.phaseFrames ?? 0
+      editorial?.stripes = stripes
+    }
+    if editorial?.style == .pattern, var pattern = source.editorial?.patternSettings {
+      pattern.phaseFrames = editorial?.pattern?.phaseFrames ?? 0
+      editorial?.pattern = pattern
+    }
+    if editorial?.style == .scrollingText, var settings = source.editorial?.scrollingSettings {
+      settings.phaseFrames = editorial?.scroller?.phaseFrames ?? 0
+      editorial?.scroller = settings
     }
     if kind == .audioVisual, var visual = source.audioVisualization {
       visual.source = audioVisualization?.source

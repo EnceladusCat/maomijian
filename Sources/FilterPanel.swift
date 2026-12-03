@@ -5,15 +5,15 @@ struct FilterPanel: View {
   @ObservedObject var updates: PanelUpdates
 
   var body: some View {
-    let clips = editor.selectedClips.filter { $0.kind == .video }
+    let clips = editor.selectedClips.filter { $0.kind.supportsFilters }
     ScrollView {
       VStack(alignment: .leading, spacing: 8) {
         Text(L("滤镜")).font(.headline)
         if clips.isEmpty {
-          Text(L("在时间线上选择图片或视频。")).foregroundStyle(UI.muted).font(.caption)
+          Text(L("在时间线上选择图片、视频或快剪图形。")).foregroundStyle(UI.muted).font(.caption)
         }
         if !clips.isEmpty && editor.selectedIDs.count > 1 {
-          Text(L("应用到 \(clips.count) 个图片或视频片段")).foregroundStyle(UI.muted).font(.caption)
+          Text(L("应用到 \(clips.count) 个片段")).foregroundStyle(UI.muted).font(.caption)
         }
         if clips.contains(where: { !$0.filters.isEmpty }) {
           FilterStackRows(editor: editor, clips: clips)

@@ -38,6 +38,12 @@ struct SourceMap {
   let track: CMPersistentTrackID
   let transform: CGAffineTransform
   let opaque: Bool
+  let transitionSamples: [Project.TransitionSample]
+
+  func sourceFrame(of clip: Clip, at frame: Int) -> Double {
+    transitionSamples.first { $0.visible.contains(frame) }?.sourceFrame(of: clip, at: frame)
+      ?? clip.sourceFrame(at: frame)
+  }
 }
 final class PreviewPlayback {
   private let lock = NSLock()
@@ -499,7 +505,8 @@ func inspect(_ u: URL) throws -> Media {
 // Fill missing media handles by stretching only the edge sample. The next
 // ordinary frame and the original audio retain their authored timestamps.
 private func insertVideo(
-  _ clip: Clip, visible: Range<Int>, source: AVAssetTrack, into lane: AVMutableCompositionTrack
+  _ clip: Clip, visible: Range<Int>, source: AVAssetTrack,
+  into lane: AVMutableCompositionTrack
 ) throws {
   let start = time(visible.lowerBound)
   let length = time(visible.count)
@@ -531,10 +538,108 @@ private func insertVideo(
   }
   let tail = length - lead - coreDuration
   if visible.upperBound > clip.end || tail <= time(2) {
-    try hold(
-      from: available.end, at: start + lead + coreDuration, duration: tail)
+    try hold(from: available.end, at: start + lead + coreDuration, duration: tail)
   }
 }
+
+private func insertVideo(
+  _ clip: Clip, visible: Range<Int>, transitionSamples: [Project.TransitionSample],
+  source: AVAssetTrack, into lane: AVMutableCompositionTrack
+) throws {
+  var next = visible.lowerBound
+  for sample in transitionSamples {
+    let start = max(next, sample.visible.lowerBound)
+    let end = min(visible.upperBound, sample.visible.upperBound)
+    guard start < end else { continue }
+    if next < start { try insertVideo(clip, visible: next..<start, source: source, into: lane) }
+    let authored = sample.authored
+    let tick = CMTime(value: 1, timescale: max(600, source.naturalTimeScale))
+    let trackRange = source.timeRange
+    let selection: CMTimeRange
+    if authored.count == 1 {
+      let duration = min(tick, trackRange.duration)
+      let edge = sourceTime(clip.sourceFrame(at: authored.lowerBound))
+      selection = CMTimeRange(start: min(max(edge, trackRange.start), trackRange.end - duration),
+                              duration: duration)
+    } else {
+      let first = sourceTime(sample.sourceFrame(of: clip, at: start))
+      let last = sourceTime(sample.sourceFrame(of: clip, at: end))
+      selection = CMTimeRangeGetIntersection(CMTimeRange(start: first, end: last), otherRange: trackRange)
+    }
+    if selection.isValid, selection.duration > .zero {
+      let target = time(start)
+      try lane.insertTimeRange(selection, of: source, at: target)
+      lane.scaleTimeRange(CMTimeRange(start: target, duration: selection.duration), toDuration: time(end - start))
+    }
+    next = end
+  }
+  if next < visible.upperBound {
+    try insertVideo(clip, visible: next..<visible.upperBound, source: source, into: lane)
+  }
+}
+private func insertLoopedAudio(
+  _ clip: Clip, loop: AudioLoop, original: CMTimeRange, input: CMTimeRange,
+  url: URL, trackID: CMPersistentTrackID, lanes: [AVMutableCompositionTrack],
+  parameters: [AVMutableAudioMixInputParameters], cancelled: () -> Bool
+) throws {
+  let lower = original.start.seconds * Double(fps)
+  let upper = original.end.seconds * Double(fps)
+  let rate = clip.effectiveRate
+  let phase = (clip.sourceIn - loop.start) / rate
+  let period = loop.period / rate
+  let lapLength = loop.span / rate
+  let overlap = loop.overlap / rate
+  let continuing = loop.continues == true
+  let crossfading = lanes.count == 2
+  let fades = AudioFades(clip)
+  func inputTime(_ frame: Double) -> CMTime {
+    input.start + CMTimeMultiplyByFloat64(input.duration, multiplier: (frame - lower) / (upper - lower))
+  }
+  for (index, lane) in lanes.enumerated() {
+    var segments = lane.segments ?? []
+    var written = segments.last?.timeMapping.target.end ?? .zero
+    func gap(to end: CMTime) {
+      if end > written {
+        segments.append(AVCompositionTrackSegment(timeRange: CMTimeRange(start: written, end: end)))
+        written = end
+      }
+    }
+    var lap = index == 1 && continuing && phase < overlap ? -1 : index
+    while true {
+      if cancelled() { throw EditError.message(L("预览更新已替换。")) }
+      let beginning = Double(clip.start) + Double(lap) * period - phase
+      if beginning >= Double(clip.end) { break }
+      let ending = beginning + lapLength
+      let inFrame = max(Double(clip.start), beginning + (lower - loop.start) / rate)
+      let outFrame = min(Double(clip.end), ending, beginning + (upper - loop.start) / rate)
+      let start = sourceTime(inFrame)
+      let finish = sourceTime(outFrame)
+      if finish > max(start, written) {
+        let from = max(lower, loop.start + (inFrame - beginning) * rate)
+        let to = min(upper, loop.start + (outFrame - beginning) * rate)
+        let selection = CMTimeRange(start: inputTime(from), end: inputTime(to))
+        if selection.duration > .zero {
+          let precedingGap = start > written ? written : nil
+          gap(to: start)
+          segments.append(AVCompositionTrackSegment(url: url, trackID: trackID, sourceTimeRange: selection,
+            targetTimeRange: CMTimeRange(start: written, end: finish)))
+          written = finish
+          if crossfading {
+            fades.applyLoopLap(volume: clip.volume, to: parameters[index],
+              visible: inFrame..<outFrame, lapStart: beginning, lapEnd: ending,
+              overlap: overlap, hasPrevious: continuing || lap != 0, precedingGap: precedingGap)
+          }
+        }
+      }
+      lap += lanes.count
+    }
+    gap(to: time(clip.end))
+    try lane.validateSegments(segments)
+    lane.segments = segments
+  }
+  if !crossfading { fades.apply(volume: Float(clip.volume), to: parameters[0]) }
+}
+
 func buildMediaGraph(
   _ p: Project, includeVideo: Bool = true, includeAudio: Bool = true,
   videoIDs: Set<UUID>? = nil, cancelled: () -> Bool
@@ -555,12 +660,36 @@ func buildMediaGraph(
     clock = clk.trackID
   }
   let visibleVideo = includeVideo ? p.videoVisibility : [:]
+  let transitionSamples = includeVideo ? p.videoTransitionSamples : [:]
   var sources = [UUID: SourceMap]()
   var stills = [UUID: URL]()
   var checkedStills = Set<UUID>()
   var assets = [UUID: (asset: AVURLAsset, video: AVAssetTrack?, audio: AVAssetTrack?)]()
   var pools = [AVMediaType: [(AVMutableCompositionTrack, Int)]]()
   var volumes = [CMPersistentTrackID: AVMutableAudioMixInputParameters]()
+  func takeLane(_ type: AVMediaType, for span: Range<Int>) throws -> AVMutableCompositionTrack {
+    var lanes = pools[type] ?? []
+    let lane: AVMutableCompositionTrack
+    if let i = lanes.firstIndex(where: { $0.1 <= span.lowerBound }) {
+      lane = lanes[i].0
+      lanes[i].1 = span.upperBound
+    } else {
+      guard let track = a.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
+      else { throw EditError.message(L("轨道数量超出系统限制。")) }
+      lane = track
+      lanes.append((track, span.upperBound))
+    }
+    pools[type] = lanes
+    return lane
+  }
+  func audioParameters(for lane: AVMutableCompositionTrack) -> AVMutableAudioMixInputParameters {
+    if let existing = volumes[lane.trackID] { return existing }
+    let next = AVMutableAudioMixInputParameters(track: lane)
+    next.audioTimePitchAlgorithm = .spectral
+    volumes[lane.trackID] = next
+    return next
+  }
+
   let mediaByID = p.mediaByID
   var availablePaths = Set<String>()
   for c in p.clips.sorted(by: { $0.start < $1.start }) where c.kind.isMedia {
@@ -609,34 +738,25 @@ func buildMediaGraph(
     }
     for (type, original) in tracks {
       let span = type == .video ? visibleVideo[c.id] ?? (c.start..<c.end) : (c.start..<c.end)
-      let desired = CMTimeRange(
+      let loop = type == .audio ? c.audioLoop : nil
+      let desired = loop.map { CMTimeRange(start: sourceTime($0.start), end: sourceTime($0.end)) } ?? CMTimeRange(
         start: sourceTime(c.sourceFrame(at: span.lowerBound)),
         end: sourceTime(c.sourceFrame(at: span.upperBound)))
       let range = CMTimeRangeGetIntersection(desired, otherRange: original.timeRange)
       guard range.isValid, range.duration.seconds > 0 else { continue }
-      var lanes = pools[type] ?? []
-      let lane: AVMutableCompositionTrack
-      if let i = lanes.firstIndex(where: { $0.1 <= span.lowerBound }) {
-        lane = lanes[i].0
-        lanes[i].1 = span.upperBound
-      } else {
-        guard
-          let t = a.addMutableTrack(
-            withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { throw EditError.message(L("轨道数量超出系统限制。")) }
-        lane = t
-        lanes.append((t, span.upperBound))
-      }
-      pools[type] = lanes
+      let lane = try takeLane(type, for: span)
       if type == .video {
-        try insertVideo(c, visible: span, source: original, into: lane)
+        let samples = transitionSamples[c.id] ?? []
+        try insertVideo(c, visible: span, transitionSamples: samples,
+                        source: original, into: lane)
         let formats = original.formatDescriptions as? [CMFormatDescription] ?? []
         let opaque = !formats.isEmpty && !original.hasMediaCharacteristic(.containsAlphaChannel)
           && formats.allSatisfy {
             [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType($0))
           }
         sources[c.id] = SourceMap(
-          track: lane.trackID, transform: original.preferredTransform, opaque: opaque)
+          track: lane.trackID, transform: original.preferredTransform, opaque: opaque,
+          transitionSamples: samples)
       } else {
         let start =
           time(c.start)
@@ -644,6 +764,7 @@ func buildMediaGraph(
         let duration = CMTimeMultiplyByFloat64(range.duration, multiplier: 1 / c.effectiveRate)
         let input: AVAssetTrack
         let inputRange: CMTimeRange
+        let inputURL: URL
         if c.pitch != 0 || c.denoise > 0 {
           let file = try ProcessedAudio.make(
             source.asset, track: original, range: range, semitones: c.pitch,
@@ -654,21 +775,29 @@ func buildMediaGraph(
           }
           input = t
           inputRange = t.timeRange
+          inputURL = file.readable.url
         } else {
           input = original
           inputRange = range
+          inputURL = source.asset.url
         }
-        do { try lane.insertTimeRange(inputRange, of: input, at: start) } catch {
+        do {
+          if let loop {
+            let lanes = loop.hasOverlap(in: c) ? [lane, try takeLane(.audio, for: span)] : [lane]
+            try insertLoopedAudio(c, loop: loop, original: range, input: inputRange, url: inputURL,
+                                  trackID: input.trackID, lanes: lanes,
+                                  parameters: lanes.map(audioParameters(for:)), cancelled: cancelled)
+          } else {
+            try lane.insertTimeRange(inputRange, of: input, at: start)
+            if inputRange.duration != duration {
+              lane.scaleTimeRange(
+                CMTimeRange(start: start, duration: inputRange.duration), toDuration: duration)
+            }
+            AudioFades(c).apply(volume: Float(c.volume), to: audioParameters(for: lane))
+          }
+        } catch {
           throw EditError.message(L("无法合成「\(media.name)」的音轨。") + " " + error.localizedDescription)
         }
-        if inputRange.duration != duration {
-          lane.scaleTimeRange(
-            CMTimeRange(start: start, duration: inputRange.duration), toDuration: duration)
-        }
-        let par = volumes[lane.trackID] ?? AVMutableAudioMixInputParameters(track: lane)
-        par.audioTimePitchAlgorithm = .spectral
-        AudioFades(c).apply(volume: Float(c.volume), to: par)
-        volumes[lane.trackID] = par
       }
     }
   }

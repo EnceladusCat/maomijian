@@ -96,10 +96,11 @@ enum Kind: String, Codable, CaseIterable {
     }
   }
   var isMedia: Bool { self == .video || self == .audio }
+  var supportsFilters: Bool { self == .video || self == .editorial }
   var isRegion: Bool { self == .highlight || self == .zoom }
   var isArt: Bool { !isMedia && self != .zoom }
   var supportsArtworkTransitions: Bool {
-    self == .text || self == .rectangle || self == .ellipse || self == .audioVisual
+    self == .text || self == .rectangle || self == .ellipse || self == .audioVisual || self == .editorial
   }
   var supportsTransitions: Bool { self == .video || supportsArtworkTransitions }
   var supportsShapeAppearance: Bool { self == .rectangle || self == .ellipse }
@@ -108,10 +109,12 @@ enum Kind: String, Codable, CaseIterable {
 enum Motion: String, CaseIterable, Codable {
   case none = "无"
   case shake = "摇晃"
+  case bounce = "弹跳"
   case slide = "滑入"
   case audioPulse = "音感"
   case pushIn = "拉近"
   case pullOut = "拉远"
+  case linearMove = "直线移动"
   case path = "自定义路径"
 
   var isZoom: Bool { self == .pushIn || self == .pullOut }
@@ -476,6 +479,7 @@ struct Clip: Identifiable, Codable, Equatable {
   var offset = 0
   var sourceFraction: Double?
   var sourceSpan: Double?
+  var audioLoop: AudioLoop?
   var speed: Double?
   var pitchSemitones: Double?
   var audioLink: UUID?
@@ -518,7 +522,8 @@ struct Clip: Identifiable, Codable, Equatable {
   func sameSource(as other: Clip) -> Bool {
     id == other.id && asset == other.asset && kind == other.kind
       && start == other.start && length == other.length && sourceIn == other.sourceIn
-      && sourceLength == other.sourceLength && volume == other.volume && pitch == other.pitch
+      && sourceLength == other.sourceLength && audioLoop == other.audioLoop
+      && volume == other.volume && pitch == other.pitch
       && audioFadeInFrames == other.audioFadeInFrames && audioFadeOutFrames == other.audioFadeOutFrames
       && denoise == other.denoise
       && from == other.from && fixedCutOffset == other.fixedCutOffset && blend == other.blend
@@ -539,10 +544,10 @@ struct Clip: Identifiable, Codable, Equatable {
     piece.length = range.count
     if range != start..<end {
       piece.audioVisualization?.followsSource = false
-      piece.motionPath = pathMotion(in: range)
+      piece.trimTravel(from: self, to: range)
     }
     if kind.isMedia && timedSource {
-      piece.setSource(sourceFrame(at: range.lowerBound), sourceFrame(at: range.upperBound))
+      piece.trimSource(from: self)
     }
     if range.upperBound != end {
       piece.endEffect = nil
@@ -553,7 +558,7 @@ struct Clip: Identifiable, Codable, Equatable {
       piece.audioFadeInFrames = nil
       piece.id = UUID()
       if kind == .timer { piece.timerPhase = (timerPhase ?? 0) + range.lowerBound - start }
-      piece.editorial?.shiftReveal(by: start - range.lowerBound)
+      piece.editorial?.trimStart(by: range.lowerBound - start)
       piece.from = nil
       piece.fixedCutOffset = nil
       piece.transitionFollowers = nil
@@ -580,7 +585,7 @@ struct Clip: Identifiable, Codable, Equatable {
     setSource(sourceIn, sourceIn + span)
   }
   func maximumLength(assetFrames: Int) -> Int {
-    guard kind.isMedia else { return maxFrames - start }
+    guard kind.isMedia, audioLoop == nil else { return maxFrames - start }
     return min(
       maxFrames - start,
       max(length, Int(floor((Double(assetFrames) - sourceIn) / effectiveRate + 1e-8))))
@@ -673,9 +678,14 @@ struct Clip: Identifiable, Codable, Equatable {
   var motionContinuous: Bool?
   var shakeAmplitude: Double?
   var shakeFrequency: Double?
+  var bounceStrength: Double?
+  var bounceHorizontalStretch: Bool?
+  var bounceAmount: Double { bounceStrength ?? 1 }
+  var stretchesBounceWidth: Bool { bounceHorizontalStretch ?? true }
   var motionZoom: Double?
   var audioMotion: AudioMotion?
   var motionPath: MotionPath?
+  var linearMotion: LinearMotion?
   var slideFrames: Int?
   var entranceFrames: Int { slideFrames ?? (motion == .slide ? motionFrames : 0) }
   var supportsMotion: Bool { kind == .video || (kind.isArt && !kind.isRegion) }
@@ -698,6 +708,11 @@ struct Clip: Identifiable, Codable, Equatable {
     }
     if motion == .path, let motionPath {
       let offset = motionPath.at(pathProgress(at: frame))
+      result.x += offset.x * size.width
+      result.y += offset.y * size.height
+    }
+    if motion == .linearMove {
+      let offset = (linearMotion ?? LinearMotion()).offset(at: pathProgress(at: frame))
       result.x += offset.x * size.width
       result.y += offset.y * size.height
     }
@@ -889,15 +904,18 @@ struct Project: Codable, Equatable {
         (0.01...2).contains(c.w), (0.01...2).contains(c.h), (0...1).contains(c.opacity),
         (0...3).contains(c.volume), (1...5).contains(c.scale), (-360...360).contains(c.angle),
         (0...maxFrames).contains(c.audioFadeInFrames ?? 0), (0...maxFrames).contains(c.audioFadeOutFrames ?? 0),
+        c.audioLoop == nil || c.kind == .audio,
         (0...1).contains(c.denoise),
         (0...maxFrames).contains(c.entryFrames), (0...maxFrames).contains(c.exitFrames),
         (0...64).contains(c.lensBorderWidth ?? Clip.defaultLensBorderWidth),
         (0...300).contains(c.entranceFrames), (1...300).contains(c.motionFrames),
         c.shakeAmplitude.map({ (0...0.1).contains($0) }) != false,
         c.shakeFrequency.map({ (0.1...12).contains($0) }) != false,
+        (0...1).contains(c.bounceAmount), c.motion != .bounce || c.supportsMotion,
         c.motionZoom.map({ (1...3).contains($0) }) != false,
         c.audioMotion?.valid != false, c.motion != .audioPulse || c.supportsMotion,
         c.motion == .path ? (c.supportsMotion && c.motionPath?.valid == true) : c.motionPath == nil,
+        c.linearMotion?.valid != false, c.motion != .linearMove || c.supportsMotion,
         (0.05...8).contains(c.displayScale), (0...1).contains(c.filterAmount ?? 1),
         c.filters.allSatisfy(\.valid),
         c.sourceCrop?.valid != false, c.visualBorder?.valid != false,
@@ -915,8 +933,9 @@ struct Project: Codable, Equatable {
       if c.kind.isMedia {
         guard let a = c.asset.flatMap({ media[$0] }), Clip.playbackRateRange.contains(c.rate),
           (-12...12).contains(c.pitch),
-          (0..<1.0).contains(c.sourceFraction ?? 0), c.sourceLength > 0,
-          a.isStill || c.sourceEnd <= Double(a.frames) + 1e-7,
+          (0..<1.0).contains(c.sourceFraction ?? 0), c.sourceLength > 0, c.sourceLength.isFinite,
+          c.audioLoop.map({ $0.containsSource(c.sourceIn, through: Double(a.frames)) })
+            ?? (a.isStill || c.sourceEnd <= Double(a.frames) + 1e-7),
           c.kind == .video ? a.video : a.audio
         else { throw EditError.message(L("素材与片段不匹配。")) }
       }
@@ -1034,6 +1053,40 @@ struct Project: Codable, Equatable {
       guard let left, left.length >= 3, next.length >= 3 else { return nil }
       return Join(before: left, after: next)
     }
+  }
+  struct TransitionSample: Equatable {
+    let visible: Range<Int>
+    let authored: Range<Int>
+
+    func sourceFrame(of clip: Clip, at frame: Int) -> Double {
+      let first = clip.sourceFrame(at: authored.lowerBound)
+      guard authored.count > 1 else { return first }
+      let progress = Double(frame - visible.lowerBound) / Double(visible.count)
+      return first + progress * Double(authored.count) * clip.effectiveRate
+    }
+  }
+
+  var videoTransitionSamples: [UUID: [TransitionSample]] {
+    let media = mediaByID
+    var samples: [UUID: [TransitionSample]] = [:]
+    for join in videoJoins where join.active {
+      let before = join.before, after = join.after
+      let style = after.transitionStyle
+      let span = join.range
+      guard style == .dissolve || style == .comparison else { continue }
+      // Borrowed handles of a contiguous source decode the same picture on
+      // both sides. Sample only the authored side of the edit for each image.
+      guard before.end == join.frame, after.start == join.frame,
+        span.lowerBound < join.frame, join.frame < span.upperBound,
+        abs(before.sourceEnd - after.sourceIn) < 1e-6,
+        let left = before.asset.flatMap({ media[$0] }), let right = after.asset.flatMap({ media[$0] }),
+        !left.isStill, !right.isStill, left.path == right.path else { continue }
+      let leftFrames = span.lowerBound..<(style == .comparison ? span.lowerBound + 1 : join.frame)
+      let rightFrames = (style == .comparison ? span.upperBound - 1 : join.frame)..<span.upperBound
+      samples[before.id, default: []].append(TransitionSample(visible: span, authored: leftFrames))
+      samples[after.id, default: []].append(TransitionSample(visible: span, authored: rightFrames))
+    }
+    return samples
   }
   // A connected chain occupies one editing lane over its combined time range.
   // Unrelated overlapping video remains independently selectable on another lane.

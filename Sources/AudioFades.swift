@@ -40,4 +40,41 @@ struct AudioFades {
                         timeRange: CMTimeRange(start: exitStart, end: last))
     }
   }
+
+  func applyLoopLap(
+    volume: Double, to mix: AVMutableAudioMixInputParameters, visible: Range<Double>,
+    lapStart: Double, lapEnd: Double, overlap: Double, hasPrevious: Bool, precedingGap: CMTime?
+  ) {
+    let tailStart = lapEnd - overlap
+    // Four ramps approximate the equal-power curve within 0.17 dB and limit
+    // the number of automation points on long timelines.
+    let steps = 4
+    var points = [visible.lowerBound, visible.upperBound]
+    points += [Double(start) + fadeIn, Double(end) - fadeOut].filter { visible.contains($0) }
+    let curveStarts = hasPrevious ? [lapStart, tailStart] : [tailStart]
+    for curveStart in curveStarts {
+      for index in 0...steps {
+        let frame = curveStart + overlap * Double(index) / Double(steps)
+        if visible.contains(frame) { points.append(frame) }
+      }
+    }
+    func level(at frame: Double) -> Float {
+      let head = hasPrevious ? bound((frame - lapStart) / overlap, 0, 1) : 1
+      let tail = bound((lapEnd - frame) / overlap, 0, 1)
+      return Float(volume * gain(at: frame) * sin(min(head, tail) * .pi / 2))
+    }
+    // Prime the gain during silence so the first sample starts at the curve's
+    // level instead of slewing down from AVFoundation's default volume.
+    if let precedingGap {
+      mix.setVolume(level(at: visible.lowerBound), at: precedingGap)
+    }
+    let sorted = points.sorted()
+    for (a, b) in zip(sorted, sorted.dropFirst()) {
+      let first = sourceTime(a)
+      let last = sourceTime(b)
+      guard last > first else { continue }
+      mix.setVolumeRamp(fromStartVolume: level(at: a), toEndVolume: level(at: b),
+                        timeRange: CMTimeRange(start: first, end: last))
+    }
+  }
 }
