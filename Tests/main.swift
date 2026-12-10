@@ -396,6 +396,111 @@ precondition(englishCues.map(\.text).joined(separator: " ") == english)
 precondition(englishCues.contains { $0.text.contains("internationalization") })
 print("Passed short Chinese and English cues, unpunctuated speech, vocabulary, pauses and timeline alignment.")
 
+do {
+  let transcript = "是云带来的六成多云营业利润从 36亿美元涨到 111亿美元利润率从 23.7%到了 36.2% 其实和 Amazon 一样谷歌发展到最后性质也变了不再是纯粹的互联网公司了当然谷歌云以前也很大"
+  let captions = CaptionSegmentation.captions(
+    [RecognizedSpeech(start: 0, end: 18, text: transcript)], offset: 75, duration: 540,
+    language: "zh-CN")
+  let lines = captions.map(\.text)
+  let breaks = lines.joined(separator: "|")
+  precondition(lines.prefix(3) == [
+    "是云带来的六成多", "云营业利润从 36亿美元涨到 111亿美元", "利润率从 23.7%到了 36.2%",
+  ])
+  precondition(lines.contains { $0.hasPrefix("其实和 Amazon 一样") })
+  precondition(!breaks.contains("发展到|最后") && !breaks.contains("纯粹|的"))
+  precondition(lines.contains { $0.hasPrefix("当然谷歌云") })
+  precondition(lines.joined().filter { !$0.isWhitespace } == transcript.filter { !$0.isWhitespace })
+  precondition(captions.first?.start == 75 && captions.last?.end == 615)
+  precondition(zip(captions, captions.dropFirst()).allSatisfy { $0.end <= $1.start })
+
+  let traditional = "前一季的市佔率從 15.3%升至 18.5%其實採用新產品之後組織的情況也有很大的變化"
+  let traditionalCues = CaptionSegmentation.captions(
+    [RecognizedSpeech(start: 0.1, end: 6, text: traditional)], offset: 0, duration: 180, language: "zh-TW")
+  precondition(traditionalCues.first?.text == "前一季的市佔率從 15.3%升至 18.5%")
+  precondition(traditionalCues.dropFirst().first?.text.hasPrefix("其實") == true)
+
+  let quarterSpeech = "自己的算力不够用找外面租的那批机器到三季度快结束才用上第四季度才要大规模用"
+  let quarters = CaptionSegmentation.captions(
+    [RecognizedSpeech(start: 0, end: 8, text: quarterSpeech)], offset: 0, duration: 240, language: "zh-CN")
+  precondition(quarters.contains { $0.text.contains("三季度") })
+  precondition(quarters.contains { $0.text.contains("第四季度") })
+}
+print("Passed spoken percentages, metric boundaries, complete clauses and traditional Chinese subtitle timing.")
+
+do {
+  let spoken = CaptionSegmentation.captions([
+    RecognizedSpeech(start: 0.1, end: 0.48, text: "Hello"),
+    RecognizedSpeech(start: 0.7, end: 0.9, text: " 🐈"),
+    RecognizedSpeech(start: 1.1, end: 1.7, text: " world."),
+  ], offset: 75, duration: 60, language: "en-US")
+  precondition(spoken.count == 1 && spoken[0].text == "Hello 🐈 world.")
+  let caption = spoken[0]
+  precondition(caption.captionSpeech?.steps == [
+    .init(frame: 0, prefix: 5), .init(frame: 18, prefix: 8), .init(frame: 30, prefix: 15),
+  ])
+  precondition(caption.spokenPrefix(at: -1) == 0 && caption.spokenPrefix(at: 17) == 5)
+  let suffix = caption.segment(caption.start + 20..<caption.end, timedSource: false)
+  precondition(suffix.spokenPrefix(at: 0) == 8 && suffix.spokenPrefix(at: 10) == 15)
+  var copy = caption
+  copy.text = "Hello kitten world."
+  precondition(copy.spokenPrefix(at: 18) == 12 && copy.spokenPrefix(at: 30) == 19)
+  copy.text = "Completely different"
+  precondition(copy.spokenPrefix(at: 30) == 0)
+  let untimed = CaptionSegmentation.captions([
+    RecognizedSpeech(start: 0, end: 1, text: "No timing", hasWordTiming: false),
+  ], offset: 0, duration: 60, language: "en-US")
+  precondition(untimed.count == 1 && untimed[0].captionSpeech == nil)
+
+  copy = caption
+  copy.id = UUID()
+  copy.start = caption.end + 6
+  var project = Project()
+  project.clips = [caption, copy]
+  project.mergeCaptions(caption.id, copy.id)
+  precondition(project.clips[0].spokenPrefix(at: caption.length + 5) == 15)
+  precondition(project.clips[0].spokenPrefix(at: caption.length + 6) == 21)
+  let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project)).checked()
+  precondition(restored == project)
+}
+print("Passed word onsets, Unicode offsets, trims, merging and caption timing persistence.")
+
+do {
+  var proofread = Clip.annotation(.caption, at: 1800)
+  proofread.length = 90
+  proofread.text = "The quick red fox.\n"
+  proofread.captionTranslation = "敏捷的红狐狸。"
+  var unmatched = Clip.annotation(.caption, at: 1800)
+  unmatched.length = 90
+  unmatched.text = "与这段声音无关。"
+  let spoken = [
+    RecognizedSpeech(start: 0.1, end: 0.3, text: "The"),
+    RecognizedSpeech(start: 0.4, end: 0.7, text: "quick"),
+    RecognizedSpeech(start: 1.15, end: 1.5, text: "brown"),
+    RecognizedSpeech(start: 1.9, end: 2.2, text: "fox"),
+  ]
+  let result = CaptionSpeechAlignment.align([proofread, unmatched], speech: spoken, offset: 1800)
+  precondition(result.count == 1)
+  let steps = result[0].captionSpeech!.steps
+  precondition(steps.map(\.frame) == [3, 12, 35, 57])
+  precondition(steps.last?.prefix == proofread.text.utf16.count)
+  var unchanged = result[0]
+  unchanged.captionSpeech = nil
+  precondition(unchanged == proofread)
+
+  var chinese = proofread
+  chinese.text = "高亮，\n在这里。"
+  let runs = [
+    RecognizedSpeech(start: 0.4, end: 0.7, text: "高亮"),
+    RecognizedSpeech(start: 1, end: 1.1, text: "在"),
+    RecognizedSpeech(start: 1.3, end: 1.7, text: "这里"),
+  ]
+  let timed = CaptionSpeechAlignment.align([chinese], speech: runs, offset: 1800).first!
+  precondition(timed.spokenPrefix(at: 11) == 0 && timed.spokenPrefix(at: 12) >= 2)
+  precondition(timed.spokenPrefix(at: 42) == chinese.text.utf16.count)
+  precondition(CaptionSpeechAlignment.align([chinese], speech: [], offset: 1800).isEmpty)
+}
+print("Passed proofread caption alignment, corrected words, low-confidence skips and preservation of authored fields.")
+
 // Pixel comparisons are exact before video compression.
 let size = CGSize(width: 240, height: 160)
 let base = bitmap(240, 160)!
@@ -485,6 +590,43 @@ precondition(decoded.first?.text == "第一行\n第二行" && decoded.first?.len
 print(
   "Passed region containment, sample mapping, spotlight brightness, transition timing, ripple and SRT checks."
 )
+
+do {
+  let editor = Editor()
+  var oldCaption = Clip.annotation(.caption, at: 0)
+  oldCaption.text = "原字幕"
+  oldCaption.captionTranslation = "Original caption"
+  let artwork = Clip.annotation(.rectangle, at: 12)
+  var style = CaptionStyle()
+  style.fontSize = 64
+  editor.change { project in
+    project.clips = [oldCaption, artwork]
+    project.captionStyle = style
+  }
+  let original = editor.p
+  let replacement = try SRT.parse("""
+    1
+    00:00:04,000 --> 00:00:05,000
+    后一条
+
+    2
+    00:00:01,000 --> 00:00:02,100
+    第一行
+    第二行
+    """)
+  editor.replaceSubtitles(with: replacement)
+  precondition(editor.p.clips == [artwork] + replacement && editor.p.captionStyle == style)
+  precondition(editor.selected == replacement[1].id && editor.transport.frame == 30)
+  precondition(editor.p.clips.last?.length == 33 && editor.p.clips.last?.text == "第一行\n第二行")
+  let applied = editor.p
+  editor.replaceSubtitles(with: [])
+  precondition(editor.p == applied)
+  editor.undo()
+  precondition(editor.p == original)
+  editor.redo()
+  precondition(editor.p == applied)
+}
+print("Passed SRT replacement, cue timing, project style, selection, and single-step undo and redo.")
 
 do {
   let source = Media(path: "/tmp/comparison-source.mp4", frames: 180, video: true, audio: false)
@@ -702,6 +844,63 @@ do {
   precondition(overVideo.compositedClips == [video] && overVideo.inlineCaptions == [moving])
   precondition(preview.captionPreview(at: 35_990) == nil)
   precondition(slice(35_900, 35_990, [video, moving], preview: false).compositedClips == [video, moving])
+
+  var highlighted = caption
+  highlighted.text = "HELLO WORLD"
+  highlighted.captionTranslation = "你好世界"
+  highlighted.captionSpeech = .init(text: highlighted.text,
+    steps: [.init(frame: 5, prefix: 5), .init(frame: 30, prefix: 11)])
+  var speechStyle = CaptionStyle()
+  speechStyle.highlightsSpeech = true
+  speechStyle.spokenColor = "#FF3300"
+  speechStyle.backgroundOpacity = 0
+  var spokenProject = Project()
+  spokenProject.captionStyle = speechStyle
+  let speechPainter = FramePainter(spokenProject, CGSize(width: 640, height: 360), preview: true)
+  let speech = Slice(CMTimeRange(start: time(358), duration: time(74)), [highlighted], [:], graph.clock,
+    speechPainter, preview: true, playback: playback, canvasFrames: nil, stills: [:])
+  composition.instructions = [speech]
+  precondition(preview.captionPreview(at: 380)?.frame == 380)
+  func textColors(at frame: Int) -> (accent: Int, white: Int) {
+    let g = bitmap(640, 360)!
+    speechPainter.paintCaptions(g, frame: frame, active: [highlighted])
+    let pixels = g.data!.assumingMemoryBound(to: UInt8.self)
+    var counts = (accent: 0, white: 0)
+    for i in stride(from: 0, to: g.bytesPerRow * g.height, by: 4) {
+      if pixels[i + 2] > 220 && pixels[i + 1] < 65 { counts.accent += 1 }
+      if pixels[i + 2] > 220 && pixels[i + 1] > 220 && pixels[i] > 220 { counts.white += 1 }
+    }
+    return counts
+  }
+  let unspoken = textColors(at: 360)
+  let firstWord = textColors(at: 380)
+  let allWords = textColors(at: 391)
+  precondition(unspoken.accent == 0 && firstWord.accent > 0 && allWords.accent > firstWord.accent)
+  precondition(allWords.white > 0 && firstWord.white > allWords.white)
+  precondition(textColors(at: 380) == firstWord)
+
+  var liftedStyle = speechStyle
+  liftedStyle.liftsSpokenWord = true
+  let onset = highlighted.captionHighlight(at: 5, style: liftedStyle)
+  let peak = highlighted.captionHighlight(at: 7, style: liftedStyle)
+  let settle = highlighted.captionHighlight(at: 13, style: liftedStyle)
+  precondition(onset.liftedRange == 0..<5 && peak.lift == 1 && onset.lift < peak.lift)
+  precondition(settle.lift < peak.lift)
+  precondition(highlighted.captionHighlight(at: 14, style: liftedStyle) == .init(prefix: 5))
+  precondition(highlighted.captionHighlight(at: 32, style: liftedStyle).liftedRange == 5..<11)
+  let artworkSize = CGSize(width: 1920, height: 1080)
+  func captionRaster(_ style: CaptionStyle, at frame: Int) -> Data {
+    let image = artwork(highlighted, size: artworkSize, style: style, localFrame: frame)!
+    let context = bitmap(image.width, image.height)!
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    return Data(bytes: context.data!, count: context.bytesPerRow * context.height)
+  }
+  precondition(captionRaster(liftedStyle, at: 7) != captionRaster(speechStyle, at: 7))
+  precondition(captionRaster(liftedStyle, at: 14) == captionRaster(speechStyle, at: 14))
+  let savedLift = try JSONDecoder().decode(CaptionStyle.self, from: JSONEncoder().encode(liftedStyle))
+  precondition(savedLift == liftedStyle && !speechStyle.liftsSpokenWord)
+  print("Passed per-word caption lift, easing, reset and style persistence.")
+  composition.instructions = [text]
 
   let live = LiveCanvasPreview()
   var draft = caption
@@ -1105,6 +1304,48 @@ let restoredLook = try JSONDecoder().decode(Project.self, from: JSONEncoder().en
 precondition(restoredLook.joins[0].after.transitionStyle == .shake)
 print(
   "Passed distinct transition renders, symmetric center-out reveal, endpoints, duration edits and look persistence.")
+
+do {
+  var seamProject = twoScenes
+  try seamProject.setTransition(enteringVideo.id, frames: 15, style: .circleWipe)
+  let span = seamProject.joins[0].range
+  let middle = span.lowerBound + 7
+  let before = transitionPixels(seamProject, frame: middle, parts: [outgoingVideo])
+  let after = transitionPixels(seamProject, frame: middle, parts: [enteringVideo])
+  let early = transitionPixels(seamProject, frame: span.lowerBound + 3, parts: seamProject.clips)
+  let half = transitionPixels(seamProject, frame: middle, parts: seamProject.clips)
+  precondition(rgbAt(early, 160, 80) == rgbAt(before, 160, 80))
+  for (x, y) in [(120, 80), (60, 80), (180, 80), (120, 20), (120, 140)] {
+    precondition(rgbAt(half, x, y) == rgbAt(after, x, y))
+  }
+  for (x, y) in [(15, 15), (225, 15), (15, 145), (225, 145), (120, 4), (196, 80)] {
+    precondition(rgbAt(half, x, y) == rgbAt(before, x, y))
+  }
+
+  var edged = Project()
+  edged.backgroundColor = "#203550"
+  edged.clips = [outgoingVideo]
+  for side in ClipEnd.allCases {
+    try edged.setEdgeEffect(EdgeTarget(clipID: outgoingVideo.id, end: side), frames: 15, style: .circleWipe)
+  }
+  let clip = edged.clips[0]
+  let background = transitionPixels(edged, frame: 0, parts: [])
+  let full = transitionPixels(edged, frame: 20, parts: [outgoingVideo])
+  let head = clip.transitionRange(at: .head)!
+  let tail = clip.transitionRange(at: .tail)!
+  precondition(transitionPixels(edged, frame: head.lowerBound, parts: [clip]) == background)
+  precondition(transitionPixels(edged, frame: tail.upperBound - 1, parts: [clip]) == background)
+  for frame in [head.lowerBound + 7, tail.lowerBound + 7] {
+    let visible = transitionPixels(edged, frame: frame, parts: [clip])
+    precondition(rgbAt(visible, 120, 80) == rgbAt(full, 120, 80))
+    precondition(rgbAt(visible, 15, 15) == rgbAt(background, 15, 15))
+  }
+  precondition(transitionPixels(edged, frame: head.lowerBound + 3, parts: [clip])
+    == transitionPixels(edged, frame: tail.upperBound - 4, parts: [clip]))
+  let saved = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(edged))
+  precondition(saved == edged && saved.duration == outgoingVideo.end)
+}
+print("Passed round mask growth, circular entrance and reverse exit, and fixed timeline timing.")
 
 // Both clip ends use the full range of previews without changing the authored clip timing.
 var trimProject = Project()

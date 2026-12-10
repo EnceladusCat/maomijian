@@ -62,7 +62,7 @@ static OrtStatus *dimensions(const OrtApi *api, const OrtValue *value, int64_t *
 
 // The upsampler scatters a dense projection of each input point to neighboring
 // output samples. Form the projection in blocks to keep the workspace bounded.
-static OrtStatus *transpose_conv(const OrtApi *api, const float *input, const float *weights,
+static OrtStatus *transpose_conv(const OrtApi *api, const float *input, const float *weights, const float *bias,
                                 float *output, int batch, int channels, int width, int rows,
                                 int taps, int stride, int output_width) {
     const int tile = width < 256 ? width : 256;
@@ -72,17 +72,28 @@ static OrtStatus *transpose_conv(const OrtApi *api, const float *input, const fl
     for (int i = 0; i < batch; ++i) {
         const float *source = input + (size_t)i * channels * width;
         float *target = output + (size_t)i * rows * output_width;
-        memset(target, 0, (size_t)rows * output_width * sizeof(float));
         for (int first = 0; first < width; first += tile) {
             const int span = width - first < tile ? width - first : tile;
             cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, projected_rows, span, channels,
                         1, weights, projected_rows, source + first, width, 0, projected, span);
             for (int row = 0; row < rows; ++row) {
                 float *line = target + (size_t)row * output_width + first * stride;
-                for (int tap = 0; tap < taps; ++tap) {
-                    const float *values = projected + (size_t)(row * taps + tap) * span;
-                    for (int sample = 0; sample < span; ++sample)
-                        line[sample * stride + tap] += values[sample];
+                const float offset = bias[row];
+                for (int tap = 0; tap < stride; ++tap) {
+                    const float *leading = projected + (size_t)(row * taps + tap) * span;
+                    if (taps == stride) {
+                        for (int sample = 0; sample < span; ++sample)
+                            line[sample * stride + tap] = (0.0f + leading[sample]) + offset;
+                        continue;
+                    }
+                    // Preserve the scatter's addition order. The first
+                    // sample may overlap the last projection of the prior tile.
+                    const float *trailing = leading + stride * span;
+                    line[tap] = ((first == 0 ? 0.0f : line[tap]) + leading[0]) + offset;
+                    for (int sample = 1; sample < span; ++sample)
+                        line[sample * stride + tap] = ((0.0f + leading[sample]) + trailing[sample - 1]) + offset;
+                    const float carry = 0.0f + trailing[span - 1];
+                    line[span * stride + tap] = first + span == width ? carry + offset : carry;
                 }
             }
         }
@@ -131,16 +142,9 @@ static OrtStatus *compute(void *state, OrtKernelContext *context) {
     CHECK(api->GetTensorMutableData(output, &output_data));
 
     if (transposed) {
-        CHECK(transpose_conv(api, input_data, weight_data, output_data, (int)x[0],
-                             (int)x[1], (int)x[2], (int)rows, (int)w[2],
-                             (int)stride, (int)output_width));
-        const float *offsets = bias_data;
-        float *target = output_data;
-        for (int batch = 0; batch < x[0]; ++batch) {
-            for (int row = 0; row < rows; ++row, target += output_width)
-                vDSP_vsadd(target, 1, offsets + row, target, 1, output_width);
-        }
-        return NULL;
+        return transpose_conv(api, input_data, weight_data, bias_data, output_data, (int)x[0],
+                              (int)x[1], (int)x[2], (int)rows, (int)w[2],
+                              (int)stride, (int)output_width);
     }
 
     const int channels = (int)x[1], width = (int)x[2], count = (int)w[0];

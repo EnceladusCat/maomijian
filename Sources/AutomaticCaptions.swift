@@ -57,7 +57,7 @@ final class CaptionProgress: @unchecked Sendable {
 
 final class AutomaticCaptions: ObservableObject {
   enum Stage {
-    case preparingAudio(CaptionProgress), preparingModel, recognizing(CaptionProgress), arranging
+    case preparingAudio(CaptionProgress), preparingModel, recognizing(CaptionProgress), arranging, aligning
 
     var label: String {
       switch self {
@@ -65,6 +65,7 @@ final class AutomaticCaptions: ObservableObject {
       case .preparingModel: return L("正在准备语言模型")
       case .recognizing: return L("正在识别字幕")
       case .arranging: return L("正在整理字幕")
+      case .aligning: return L("正在对齐口播高亮")
       }
     }
   }
@@ -83,6 +84,7 @@ final class AutomaticCaptions: ObservableObject {
 
   func start(
     project: Project, offset: Int, language: CaptionLanguage, terms: [String],
+    aligning captions: [Clip]? = nil, audioWindow: Range<Int>? = nil,
     completion: @escaping (Result<[Clip], Error>) -> Void
   ) {
     guard stage == nil else { return }
@@ -98,13 +100,17 @@ final class AutomaticCaptions: ObservableObject {
           try Task.checkCancellation()
           let audio = try MediaScratch.shared.make(.audio)
           defer { withExtendedLifetime(audio) {} }
-          try export.runAudio(project, to: audio.url) { audioProgress.update($0) }
+          try export.runAudio(project, to: audio.url, frames: audioWindow) { audioProgress.update($0) }
           try Task.checkCancellation()
           await MainActor.run { [weak self] in self?.report(.preparingModel, id: id) }
           let speech = try await Self.transcribe(audio.url, language: language, terms: terms) { progress in
             await MainActor.run { [weak self] in self?.report(.recognizing(progress), id: id) }
           }
           try Task.checkCancellation()
+          if let captions {
+            await MainActor.run { [weak self] in self?.report(.aligning, id: id) }
+            return CaptionSpeechAlignment.align(captions, speech: speech, offset: offset + (audioWindow?.lowerBound ?? 0))
+          }
           await MainActor.run { [weak self] in self?.report(.arranging, id: id) }
           return CaptionSegmentation.captions(
             speech, offset: offset, duration: project.duration, language: language.rawValue, terms: terms)
@@ -180,7 +186,8 @@ final class AutomaticCaptions: ObservableObject {
         }
       }
       return spans.isEmpty
-        ? [RecognizedSpeech(start: fallback.start.seconds, end: fallback.end.seconds, text: String(text.characters))]
+        ? [RecognizedSpeech(start: fallback.start.seconds, end: fallback.end.seconds,
+                            text: String(text.characters), hasWordTiming: false)]
         : spans
     }
 

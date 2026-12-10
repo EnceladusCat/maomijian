@@ -58,6 +58,7 @@ struct CaptionPanel: View {
   @State private var showBox = false
   @State private var name = ""
   @State private var feedback = ""
+  @State private var alignmentFeedback = ""
   @State private var language = AppLanguage.current == .english ? CaptionLanguage.english : .mandarin
   @State private var selection = false
   @State private var replacing = false
@@ -190,6 +191,21 @@ struct CaptionPanel: View {
           }.frame(minHeight: 40)
         }.buttonStyle(PrimaryButton())
           .disabled(selection ? e.captionAudioSelection == nil : !e.canExportAudio)
+        if captions.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+          Button {
+            saveTerms()
+            alignmentFeedback = ""
+            e.alignCaptionHighlights(language: language, selection: selection) { alignmentFeedback = $0 }
+          } label: {
+            Label(L("对齐口播高亮"), systemImage: "waveform.badge.magnifyingglass")
+              .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+          }.buttonStyle(QuietButton())
+            .disabled(selection ? e.captionAudioSelection == nil : !e.canExportAudio)
+            .help(L("为所选字幕补充口播时间。未选字幕时处理全部。"))
+          if !alignmentFeedback.isEmpty {
+            Text(alignmentFeedback).font(.caption).foregroundStyle(UI.muted)
+          }
+        }
       }
       DisclosureGroup(L("识别选项"), isExpanded: $showAdvanced) {
         VStack(alignment: .leading, spacing: 7) {
@@ -250,6 +266,15 @@ struct CaptionPanel: View {
 
   @ViewBuilder private var styling: some View {
     CaptionSwatch(style: style)
+    Toggle(L("口播同步高亮"), isOn: bind(\.highlightsSpeech))
+    if style.highlightsSpeech {
+      color(L("口播高亮颜色"), \.spokenColor)
+      Toggle(L("当前词上浮"), isOn: bind(\.liftsSpokenWord))
+      if !captions.contains(where: { $0.alignedCaptionSpeech != nil }) {
+        Text(L("可在「生成」中使用「对齐口播高亮」。"))
+          .font(.caption).foregroundStyle(UI.muted)
+      }
+    }
     choice(L("模板"), value: L("应用模板")) {
       Button(L("默认字幕")) {
         e.change { $0.captionStyle = CaptionStyle() }
@@ -318,9 +343,14 @@ private struct CaptionSwatch: View {
     let image: CGImage? = {
       var clip = Clip.annotation(.caption, at: 0)
       clip.text = L("字幕预览")
+      let first = clip.text.firstIndex(of: " ").map { String(clip.text[..<$0]) } ?? String(clip.text.prefix(2))
+      if !first.isEmpty {
+        clip.captionSpeech = CaptionSpeechTiming(text: clip.text,
+          steps: [.init(frame: 0, prefix: first.utf16.count)])
+      }
       clip.w = 0.31
       clip.h = 0.11
-      return artwork(clip, size: CGSize(width: 960, height: 540), style: style)
+      return artwork(clip, size: CGSize(width: 960, height: 540), style: style, localFrame: 2)
     }()
     ZStack {
       RoundedRectangle(cornerRadius: 4).fill(UI.deep)
@@ -347,7 +377,7 @@ private struct CaptionGenerationProgress: View {
         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
           ProgressView(value: progress.snapshot().fraction).controlSize(.small)
         }
-      case .preparingModel, .arranging:
+      case .preparingModel, .arranging, .aligning:
         ProgressView().controlSize(.small)
       }
     }.frame(maxWidth: .infinity, alignment: .leading)

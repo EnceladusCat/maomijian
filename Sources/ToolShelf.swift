@@ -397,6 +397,13 @@ private struct TransitionSwatch: View {
           arrows.addLine(to: CGPoint(x: tip - direction * 4, y: frame.midY + 3))
         }
         ctx.stroke(arrows, with: .color(.white), style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+      case .circleWipe:
+        let frame = box.insetBy(dx: 4, dy: 5)
+        let diameter = frame.height * 0.82
+        let circle = CGRect(x: frame.midX - diameter / 2, y: frame.midY - diameter / 2,
+                            width: diameter, height: diameter)
+        ctx.fill(Path(frame), with: .color(blue))
+        ctx.fill(Path(ellipseIn: circle), with: .color(mint))
       case .comparison:
         ctx.fill(Path(box.insetBy(dx: 4, dy: 5)), with: .color(blue))
         var split = Path()

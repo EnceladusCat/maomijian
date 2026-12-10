@@ -106,7 +106,37 @@ struct WrappedText {
   let padding: CGFloat
   var lines: [(CTLine, CGPoint)] { textLines(frame, origin: origin) }
 
-  init(_ c: Clip, in rect: CGRect, unit: CGFloat, style: CaptionStyle? = nil) {
+  func draw(lifted range: Range<Int>, by offset: CGFloat, in g: CGContext) {
+    g.saveGState()
+    defer { g.restoreGState() }
+    g.textMatrix = .identity
+    for (line, baseline) in lines {
+      for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+        let count = CTRunGetGlyphCount(run)
+        guard count > 0 else { continue }
+        let string = CTRunGetStringRange(run)
+        let bounds = string.location..<(string.location + string.length)
+        let overlaps = bounds.overlaps(range)
+        if !overlaps || (range.lowerBound <= bounds.lowerBound && bounds.upperBound <= range.upperBound) {
+          let dy = overlaps ? offset : 0
+          g.textPosition = CGPoint(x: baseline.x, y: baseline.y + dy)
+          CTRunDraw(run, g, CFRange(location: 0, length: 0))
+          continue
+        }
+        var indices = [CFIndex](repeating: 0, count: count)
+        CTRunGetStringIndices(run, CFRange(location: 0, length: 0), &indices)
+        var start = 0
+        for i in 1...count where i == count || range.contains(indices[i]) != range.contains(indices[start]) {
+          let dy = range.contains(indices[start]) ? offset : 0
+          g.textPosition = CGPoint(x: baseline.x, y: baseline.y + dy)
+          CTRunDraw(run, g, CFRange(location: start, length: i - start))
+          start = i
+        }
+      }
+    }
+  }
+
+  init(_ c: Clip, in rect: CGRect, unit: CGFloat, style: CaptionStyle? = nil, spokenPrefix: Int = 0) {
     let caption = c.kind == .caption ? style : nil
     let appearance = c.kind == .caption ? nil : c.textAppearance
     let outline = appearance?.outline
@@ -141,7 +171,10 @@ struct WrappedText {
         attributes[.strokeWidth] = -100 * style.outlineWidth * unit / pointSize
       }
       if c.kind == .text && c.textAnimation?.characters == true { attributes[.ligature] = 0 }
-      let attr = NSAttributedString(string: text, attributes: attributes)
+      let attr = NSMutableAttributedString(string: text, attributes: attributes)
+      if let caption, spokenPrefix > 0, let color = NSColor(cgColor: ink(caption.spokenColor)) {
+        attr.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: spokenPrefix))
+      }
       setter = CTFramesetterCreateWithAttributedString(attr)
       measured = CTFramesetterSuggestFrameSizeWithConstraints(
         setter, CFRangeMake(0, 0), nil,
@@ -223,7 +256,8 @@ func artwork(
     let unit = min(size.width, size.height) / 1080
     let appearance = c.kind == .caption ? nil : c.textAppearance
     let outline = appearance?.outline
-    let layout = WrappedText(c, in: rect, unit: unit, style: style)
+    let spoken = c.captionHighlight(at: localFrame, style: caption)
+    let layout = WrappedText(c, in: rect, unit: unit, style: style, spokenPrefix: spoken.prefix)
     let pad = layout.padding
     let measured = layout.measured
     if c.kind == .caption && !c.captionText.isEmpty {
@@ -260,7 +294,12 @@ func artwork(
     if let outline, outline.style != .none {
       traceGlyphs(textFrame, outline, origin: origin, scale: unit, in: g)
     }
-    CTFrameDraw(textFrame, g)
+    if let lifted = spoken.liftedRange {
+      let rise = min(layout.fontSize * 0.17, layout.padding * 0.85)
+      layout.draw(lifted: lifted, by: rise * spoken.lift, in: g)
+    } else {
+      CTFrameDraw(textFrame, g)
+    }
     if let duotone, let face {
       g.setShadow(offset: .zero, blur: 0, color: nil)
       TextColorPaint.draw(duotone, face: face, in: g)
@@ -385,7 +424,7 @@ final class FramePainter {
     let id: UUID
     let variant: Int
   }
-  private var artworks = [ArtworkKey: (text: String, waiting: Bool, image: CGImage)]()
+  private var artworks = [ArtworkKey: (text: String, waiting: Bool, spoken: CaptionSpeechHighlight, image: CGImage)]()
   private var textLayouts = [UUID: (text: String, appearance: TextAppearance, color: String, layout: FixedText)]()
   private var scrollLayouts = [UUID: (
     text: String, settings: EditorialScroller, color: String, width: CGFloat, layout: ScrollingTextLayout)]()
@@ -471,16 +510,19 @@ final class FramePainter {
 
   private func image(for c: Clip, at frame: Int, waitingForReveal: Bool = false) -> CGImage? {
     let text = c.displayedText(at: frame)
+    let spoken = c.captionHighlight(at: frame - c.start, style: project.captionStyle)
     let key = ArtworkKey(id: c.id, variant: c.editorial?.textureVariant(at: frame - c.start) ?? 0)
     lock.lock()
     defer { lock.unlock() }
-    if let cached = artworks[key], cached.text == text, cached.waiting == waitingForReveal { return cached.image }
+    if let cached = artworks[key], cached.text == text, cached.waiting == waitingForReveal, cached.spoken == spoken {
+      return cached.image
+    }
     if artworks.count >= 48 { artworks.removeAll(keepingCapacity: true) }
     var drawing = c
     drawing.text = text
     guard let result = artwork(drawing, size: size, style: project.captionStyle,
                                waitingForReveal: waitingForReveal, localFrame: frame - c.start) else { return nil }
-    artworks[key] = (text, waitingForReveal, result)
+    artworks[key] = (text, waitingForReveal, spoken, result)
     return result
   }
   private func layout(for c: Clip, appearance: TextAppearance, at frame: Int) -> FixedText {
@@ -675,7 +717,7 @@ final class FramePainter {
         edge.look, at: frame, progress: edge.progress(at: frame),
         outgoing: edge.side == .head ? other : active,
         entering: edge.side == .head ? active : other,
-        in: g, source: source)
+        edge: edge.side, in: g, source: source)
       return
     }
     paintScene(g, frame: frame, active: active, source: source)
@@ -688,7 +730,7 @@ final class FramePainter {
 
   private func paintTransition(
     _ look: TransitionLook, at frame: Int, progress: Double, outgoing: [Clip],
-    entering: [Clip], in g: CGContext, artworkOnly: Bool = false,
+    entering: [Clip], edge: ClipEnd? = nil, in g: CGContext, artworkOnly: Bool = false,
     source: (UUID, CGSize) -> Picture?
   ) {
     func paint(_ clips: [Clip], in target: CGContext) {
@@ -751,20 +793,29 @@ final class FramePainter {
       }
       return
     }
-    if look == .unfold {
-      paint(outgoing, in: g)
-      let opening = rect.insetBy(dx: rect.width * (1 - ease(progress)) / 2, dy: 0)
+    if look == .unfold || look == .circleWipe {
+      let closing = look == .circleWipe && edge == .tail
+      let inside = closing ? outgoing : entering
+      paint(closing ? entering : outgoing, in: g)
+      let amount = ease(progress)
       g.saveGState()
-      g.clip(to: opening)
+      if look == .circleWipe {
+        let radius = hypot(rect.width, rect.height) * (closing ? 1 - amount : amount) / 2
+        g.addEllipse(in: CGRect(x: rect.midX - radius, y: rect.midY - radius,
+                                width: radius * 2, height: radius * 2))
+        g.clip()
+      } else {
+        g.clip(to: rect.insetBy(dx: rect.width * (1 - amount) / 2, dy: 0))
+      }
       if artworkOnly { g.clear(rect) }
-      // A zoom lens reads neighboring pixels, so it needs the full entering scene.
-      if entering.contains(where: { $0.kind == .zoom }),
+      // A zoom lens reads pixels outside the mask, so it needs the whole scene.
+      if inside.contains(where: { $0.kind == .zoom }),
         let scene = bitmap(Int(size.width), Int(size.height))
       {
-        paint(entering, in: scene)
+        paint(inside, in: scene)
         if let image = scene.makeImage() { g.draw(image, in: rect) }
       } else {
-        paint(entering, in: g)
+        paint(inside, in: g)
       }
       g.restoreGState()
       return
@@ -800,7 +851,7 @@ final class FramePainter {
     }
 
     switch look {
-    case .unfold, .dissolve:
+    case .unfold, .circleWipe, .dissolve:
       break
     case .slide:
       let phase = SlidePhase(progress)
@@ -1129,19 +1180,20 @@ final class FramePainter {
     _ edge: ActiveEdge, parts: [Clip], frame: Int, in g: CGContext, source: (UUID, CGSize) -> Picture?
   ) {
     paintArtworkTransition(edge.look, progress: edge.progress(at: frame), frame: frame,
-      before: edge.side == .tail ? parts : [], after: edge.side == .head ? parts : [], in: g, source: source)
+      before: edge.side == .tail ? parts : [], after: edge.side == .head ? parts : [],
+      edge: edge.side, in: g, source: source)
   }
 
   private func paintArtworkTransition(
     _ look: TransitionLook, progress: Double, frame: Int, before: [Clip], after: [Clip],
-    in g: CGContext, source: (UUID, CGSize) -> Picture?
+    edge: ClipEnd? = nil, in g: CGContext, source: (UUID, CGSize) -> Picture?
   ) {
     g.saveGState()
     defer { g.restoreGState() }
     // Artwork is drawn top-down; the transition painter uses a bottom-up context.
     g.translateBy(x: 0, y: size.height)
     g.scaleBy(x: 1, y: -1)
-    paintTransition(look, at: frame, progress: progress, outgoing: before, entering: after,
+    paintTransition(look, at: frame, progress: progress, outgoing: before, entering: after, edge: edge,
       in: g, artworkOnly: true, source: source)
   }
 

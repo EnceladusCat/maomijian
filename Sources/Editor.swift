@@ -1662,6 +1662,7 @@ final class Editor: ObservableObject {
         v.start = c.start + shift
         v.length = c.length - shift
         if c.kind == .timer { v.timerPhase = (c.timerPhase ?? 0) + shift }
+        v.captionSpeech?.trim(by: shift)
         v.editorial?.trimStart(by: shift)
         if shift > 0 { v.trimTravel(from: c, to: v.start..<v.end) }
         if timedSource { v.trimSource(from: c) }
@@ -1864,27 +1865,36 @@ final class Editor: ObservableObject {
       }
     }
   }
-  func subtitleImport() {
+  private func subtitlePicker() -> NSOpenPanel {
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [UTType(filenameExtension: "srt") ?? .plainText]
+    return panel
+  }
+
+  private func readSubtitles(_ url: URL, complete: @escaping (Result<[Clip], Error>) -> Void) {
+    fileReads.async {
+      let result = Result { try SRT.parse(String(contentsOf: url, encoding: .utf8)) }
+      DispatchQueue.main.async { complete(result) }
+    }
+  }
+
+  func subtitleImport() {
+    let panel = subtitlePicker()
     guard panel.runModal() == .OK, let u = panel.url else { return }
     let generation = generation
     status = L("正在读取字幕…")
-    fileReads.async { [weak self] in
-      let result = Result { try SRT.parse(String(contentsOf: u, encoding: .utf8)) }
-      DispatchQueue.main.async {
-        guard let self, self.generation == generation else { return }
-        switch result {
-        case .success(let list):
-          guard let first = list.first else { return }
-          self.change { $0.clips += list }
-          self.selected = first.id
-          self.seek(first.start)
-          self.status = L("已导入 \(list.count) 条字幕")
-        case .failure(let error):
-          self.status = L("就绪")
-          self.error = error.localizedDescription
-        }
+    readSubtitles(u) { [weak self] result in
+      guard let self, self.generation == generation else { return }
+      switch result {
+      case .success(let list):
+        guard let first = list.first else { return }
+        self.change { $0.clips += list }
+        self.selected = first.id
+        self.seek(first.start)
+        self.status = L("已导入 \(list.count) 条字幕")
+      case .failure(let error):
+        self.status = L("就绪")
+        self.error = error.localizedDescription
       }
     }
   }
@@ -1911,14 +1921,70 @@ final class Editor: ObservableObject {
     return (audio, offset)
   }
 
+  private var captionRecognitionTerms: [String] {
+    let terms = (p.captionTerms ?? "").split(whereSeparator: { ",，、;；\n".contains($0) })
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    return Array((terms + CaptionGlossary(p.captionGlossary).recognitionTerms).prefix(100))
+  }
+
+  func alignCaptionHighlights(language: CaptionLanguage, selection: Bool, report: @escaping (String) -> Void) {
+    let audioID = selection ? captionAudioSelection?.id : nil
+    guard !selection || audioID != nil, let (audio, offset) = captionAudio(audioID) else { return }
+    let selected = Set(selectedIDs)
+    let existing = p.clips.filter { $0.kind == .caption }
+    let targeted = existing.filter { selected.contains($0.id) }
+    let captions = (targeted.isEmpty ? existing : targeted).filter {
+      !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && $0.start < offset + audio.duration && $0.end > offset
+    }
+    guard let first = captions.map(\.start).min(), let last = captions.map(\.end).max() else {
+      error = L("这段音频范围内没有可以对齐的字幕。")
+      return
+    }
+    let window = max(0, first - offset - fps / 2)..<min(audio.duration, last - offset + fps / 2)
+    let generation = generation
+    automaticCaptions.start(project: audio, offset: offset, language: language, terms: captionRecognitionTerms,
+                            aligning: captions, audioWindow: window) { [weak self] result in
+      guard let self, self.generation == generation else { return }
+      switch result {
+      case .success(let aligned):
+        guard let (current, anchor) = self.captionAudio(audioID), current == audio, anchor == offset else {
+          self.error = L("音频时间线已更改，请重新对齐口播高亮。")
+          return
+        }
+        let matches = Dictionary(uniqueKeysWithValues: aligned.map { ($0.id, $0) })
+        let updates = self.p.clips.compactMap { clip -> (UUID, CaptionSpeechTiming)? in
+          guard let match = matches[clip.id], let timing = match.captionSpeech,
+            clip.kind == .caption, clip.start == match.start, clip.length == match.length,
+            clip.text.utf16.elementsEqual(match.text.utf16) else { return nil }
+          return (clip.id, timing)
+        }
+        guard !updates.isEmpty else {
+          self.error = L("没有找到可以可靠对齐的口播，请检查语言或音频来源。")
+          return
+        }
+        let timings = Dictionary(uniqueKeysWithValues: updates)
+        self.change { project in
+          for index in project.clips.indices {
+            if let timing = timings[project.clips[index].id] { project.clips[index].captionSpeech = timing }
+          }
+        }
+        let skipped = captions.count - updates.count
+        let summary = L("已对齐 \(updates.count) 条字幕")
+          + (skipped > 0 ? L("，跳过 \(skipped) 条") : "")
+        self.status = summary
+        report(summary)
+      case .failure(let error):
+        self.error = L("口播高亮对齐失败。") + error.localizedDescription
+      }
+    }
+  }
+
   func generateCaptions(language: CaptionLanguage, selection: Bool, replacing: Bool) {
     let id = selection ? captionAudioSelection?.id : nil
     guard !selection || id != nil, let (audio, offset) = captionAudio(id) else { return }
-    let terms = (p.captionTerms ?? "").split(whereSeparator: { ",，、;；\n".contains($0) })
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     let generation = generation
-    let recognition = terms + CaptionGlossary(p.captionGlossary).recognitionTerms
-    automaticCaptions.start(project: audio, offset: offset, language: language, terms: Array(recognition.prefix(100))) {
+    automaticCaptions.start(project: audio, offset: offset, language: language, terms: captionRecognitionTerms) {
       [weak self] result in
       guard let self, self.generation == generation else { return }
       switch result {
@@ -2052,26 +2118,62 @@ final class Editor: ObservableObject {
     sheet.title = L("批量校对字幕")
     sheet.appearance = NSAppearance(named: .darkAqua)
     let generation = generation
+    let original = p.clips.filter { $0.kind == .caption }
     let view = CaptionReview(
-      captions: p.clips.filter { $0.kind == .caption },
+      captions: original,
       seek: { [weak self] in self?.seek($0) },
-      cancel: { [weak window, weak sheet] in if let sheet { window?.endSheet(sheet) } }
-    ) { [weak self, weak window, weak sheet] edited in
+      cancel: { [weak window, weak sheet] in if let sheet { window?.endSheet(sheet) } },
+      loadSRT: { [weak self, weak sheet] complete in
+        guard let self, let sheet else { complete(nil); return }
+        let picker = self.subtitlePicker()
+        picker.prompt = L("载入 SRT")
+        picker.beginSheetModal(for: sheet) { [weak self, weak sheet] response in
+          guard let self, let url = picker.url, response == .OK else { complete(nil); return }
+          self.readSubtitles(url) { [weak self, weak sheet] result in
+            guard sheet?.sheetParent != nil else { return }
+            complete(self?.generation == generation ? result : nil)
+          }
+        }
+      }
+    ) { [weak self, weak window, weak sheet] edit in
       guard let self, let sheet else { return }
       window?.endSheet(sheet)
       guard self.generation == generation else { return }
-      let rows = Dictionary(uniqueKeysWithValues: edited.map { ($0.id, $0) })
-      self.change { project in
-        for index in project.clips.indices where project.clips[index].kind == .caption {
-          if let row = rows[project.clips[index].id] {
-            project.clips[index].text = row.text
-            project.clips[index].captionTranslation = row.captionTranslation
+      switch edit {
+      case .corrections(let edited):
+        let rows = Dictionary(uniqueKeysWithValues: edited.map { ($0.id, $0) })
+        self.change { project in
+          for index in project.clips.indices where project.clips[index].kind == .caption {
+            if let row = rows[project.clips[index].id] {
+              project.clips[index].text = row.text
+              project.clips[index].captionTranslation = row.captionTranslation
+            }
           }
         }
+      case .replacement(let captions):
+        guard self.p.clips.filter({ $0.kind == .caption }) == original else {
+          self.error = L("字幕已更改，请重新打开批量校对后再替换。")
+          return
+        }
+        self.replaceSubtitles(with: captions)
       }
     }
     sheet.contentView = NSHostingView(rootView: view)
     window.beginSheet(sheet) { _ in sheet.contentView = nil }
+  }
+
+  func replaceSubtitles(with captions: [Clip]) {
+    guard let first = captions.min(by: { $0.start < $1.start }), captions.allSatisfy({ $0.kind == .caption })
+    else { return }
+    change { project in
+      project.clips.removeAll { $0.kind == .caption }
+      project.clips.append(contentsOf: captions)
+      project.clearSingletonGroups()
+    }
+    guard p.clips.contains(where: { $0.id == first.id }) else { return }
+    selected = first.id
+    seek(first.start)
+    status = L("已替换为 \(captions.count) 条字幕")
   }
 
   var canExportSubtitles: Bool { p.clips.contains { $0.kind == .caption } }

@@ -1,21 +1,31 @@
 import SwiftUI
 
 struct CaptionReview: View {
+  enum Edit {
+    case corrections([Clip])
+    case replacement([Clip])
+  }
+
   @State private var lines: [Clip]
   @State private var find = ""
   @State private var replacement = ""
   @State private var feedback = ""
+  @State private var replacingFile = false
+  @State private var readingFile = false
   let seek: (Int) -> Void
   let cancel: () -> Void
-  let apply: ([Clip]) -> Void
+  let loadSRT: (@escaping (Result<[Clip], Error>?) -> Void) -> Void
+  let apply: (Edit) -> Void
 
   init(
     captions: [Clip], seek: @escaping (Int) -> Void, cancel: @escaping () -> Void,
-    apply: @escaping ([Clip]) -> Void
+    loadSRT: @escaping (@escaping (Result<[Clip], Error>?) -> Void) -> Void,
+    apply: @escaping (Edit) -> Void
   ) {
     _lines = State(initialValue: captions.sorted { $0.start < $1.start })
     self.seek = seek
     self.cancel = cancel
+    self.loadSRT = loadSRT
     self.apply = apply
   }
 
@@ -37,6 +47,25 @@ struct CaptionReview: View {
     }
     feedback = L("已修改 \(count) 条字幕")
     find = ""
+  }
+
+  private func replaceFromSRT() {
+    readingFile = true
+    loadSRT { result in
+      readingFile = false
+      switch result {
+      case .success(let captions):
+        lines = captions.sorted { $0.start < $1.start }
+        replacingFile = true
+        find = ""
+        replacement = ""
+        feedback = ""
+      case .failure(let error):
+        feedback = error.localizedDescription
+      case nil:
+        break
+      }
+    }
   }
 
   var body: some View {
@@ -71,17 +100,25 @@ struct CaptionReview: View {
             }
           }.padding(.vertical, 2)
         }
-      }.scrollContentBackground(.hidden).background(UI.deep)
+      }.id(lines.first?.id).scrollContentBackground(.hidden).background(UI.deep)
       HStack {
+        Button(action: replaceFromSRT) {
+          Label(L("替换 SRT…"), systemImage: "doc.badge.arrow.up")
+        }.buttonStyle(QuietButton()).disabled(readingFile)
         Spacer()
         Button(L("取消"), action: cancel).buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
-        Button(L("应用校对")) {
+        Button(replacingFile ? L("应用替换") : L("应用校对")) {
           guard !lines.contains(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             feedback = L("请补全空白字幕后再应用")
             return
           }
-          apply(lines)
+          apply(replacingFile ? .replacement(lines) : .corrections(lines))
         }.buttonStyle(PrimaryButton(tint: UI.mint)).keyboardShortcut(.defaultAction)
+          .disabled(readingFile)
+      }
+      if readingFile || replacingFile {
+        Text(readingFile ? L("正在读取字幕…") : L("应用后，将按 SRT 的正文和时间码替换工程中的全部字幕。"))
+          .font(.caption).foregroundStyle(UI.muted)
       }
     }.padding(16).frame(width: 680, height: 476).background(UI.panel)
   }

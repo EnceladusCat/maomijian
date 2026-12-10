@@ -45,4 +45,4 @@ Apple 芯片版可运行 `bash Scripts/package-compact.sh "$PWD/毛咪剪.app" "
 
 ## 许可证
 
-本项目代码与自有资源以 [MIT 许可证](LICENSE) 发布。WebM 导入和 M4A 配音导出使用 [FFmpeg](https://ffmpeg.org/)（LGPL 2.1 或更高版本），其中 AV1 解码使用 [dav1d](https://www.videolan.org/projects/dav1d.html)（BSD-2-Clause）。构建包附有对应源码、构建脚本和许可。随包附有第三方运行组件的许可与声明。首次使用配音时单独下载的权重遵循 [Audio8 Community License v1.0](https://huggingface.co/Edge0/audio8-TTS-0.1B-ONNX-INT8/blob/4b04c49d6fd8155257e4aa8972df203af97173ba/LICENSE)。
+本项目代码与自有资源以 [MIT 许可证](LICENSE) 发布。WebM 导入和 M4A 配音导出使用 [FFmpeg](https://ffmpeg.org/)（LGPL 2.1 或更高版本），其中 AV1 解码使用 [dav1d](https://www.videolan.org/projects/dav1d.html)（BSD-2-Clause）。构建包附有对应源码、构建脚本和许可。随包附有第三方运行组件的许可与声明。Audio8 的预优化解码图和首次使用时单独下载的模型权重适用 [Audio8 Community License v1.0](Resources/Audio8/decoder-graph-LICENSE.txt)。

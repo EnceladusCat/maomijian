@@ -113,12 +113,12 @@ final class ExportJob {
     progress(1)
   }
 
-  func runAudio(_ p: Project, to url: URL, progress: (Double) -> Void) throws {
+  func runAudio(_ p: Project, to url: URL, frames: Range<Int>? = nil, progress: (Double) -> Void) throws {
     try Self.checkDestination(url, project: p)
     try check()
     let staged = try MediaScratch.shared.make(.audio, beside: url.deletingLastPathComponent())
     defer { withExtendedLifetime(staged) {} }
-    try encodeAudio(p, to: staged.url, progress: progress)
+    try encodeAudio(p, to: staged.url, frames: frames, progress: progress)
     try finish { try Self.commit(staged.url, url) }
     progress(1)
   }
@@ -303,8 +303,12 @@ final class ExportJob {
               audio: audio, progress: progress)
   }
 
-  private func encodeAudio(_ p: Project, to url: URL, progress: (Double) -> Void) throws {
+  private func encodeAudio(_ p: Project, to url: URL, frames: Range<Int>? = nil, progress: (Double) -> Void) throws {
     try check()
+    let window = frames ?? 0..<p.duration
+    guard window.lowerBound >= 0, window.upperBound <= p.duration, !window.isEmpty else {
+      throw EditError.message(L("时间线上没有可导出的音频。"))
+    }
     let graph = try buildMediaGraph(p, includeVideo: false, cancelled: { self.cancelled })
     guard !graph.audio.inputParameters.isEmpty else {
       throw EditError.message(L("时间线上没有可导出的音频。"))
@@ -316,7 +320,7 @@ final class ExportJob {
       throw EditError.message(L("时间线上没有可导出的音频。"))
     }
     audio.padsAudioToEnd = true
-    let range = CMTimeRange(start: .zero, duration: time(p.duration))
+    let range = CMTimeRange(start: time(window.lowerBound), duration: time(window.count))
     try write(reader, writer, range: range, video: nil, audio: audio, progress: progress)
   }
 

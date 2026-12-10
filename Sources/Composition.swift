@@ -90,7 +90,10 @@ final class Slice: NSObject, AVVideoCompositionInstructionProtocol {
     // A visual interval publishes its picture and subtitles in one buffer.
     presentsCaptionsSeparately = editing && compositedClips.isEmpty
     inlineCaptions = editing ? captions : []
-    animatedCaptions = captions.contains { $0.motion != .none || $0.entranceFrames > 0 }
+    animatedCaptions = captions.contains {
+      $0.motion != .none || $0.entranceFrames > 0
+        || (painter.project.captionStyle?.highlightsSpeech == true && $0.alignedCaptionSpeech != nil)
+    }
     self.sources = sources
     self.painter = painter
     if let clip = clips.first(where: { $0.kind == .video }),

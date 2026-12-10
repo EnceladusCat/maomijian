@@ -203,6 +203,7 @@ enum TransitionLook: String, Codable, CaseIterable {
   case zoom = "模糊动感放大"
   case dissolve = "叠化"
   case unfold = "展开"
+  case circleWipe = "圆形遮罩"
   case warp = "变焦扭曲"
   case glitch = "幻彩故障"
   case comparison = "前后对比"
@@ -545,6 +546,7 @@ struct Clip: Identifiable, Codable, Equatable {
     if range != start..<end {
       piece.audioVisualization?.followsSource = false
       piece.trimTravel(from: self, to: range)
+      piece.captionSpeech?.trim(by: range.lowerBound - start)
     }
     if kind.isMedia && timedSource {
       piece.trimSource(from: self)
@@ -590,8 +592,15 @@ struct Clip: Identifiable, Codable, Equatable {
       maxFrames - start,
       max(length, Int(floor((Double(assetFrames) - sourceIn) / effectiveRate + 1e-8))))
   }
-  var text = ""
+  var text = "" {
+    didSet {
+      if let captionSpeech, !text.utf16.elementsEqual(oldValue.utf16) {
+        self.captionSpeech = captionSpeech.revising(text)
+      }
+    }
+  }
   var captionTranslation: String?
+  var captionSpeech: CaptionSpeechTiming?
   var captionText: String {
     guard let captionTranslation, !captionTranslation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return text }
@@ -821,6 +830,21 @@ struct CaptionStyle: Codable, Equatable {
   var foreground = "#FFFFFF", outline = "#10141D", outlineWidth = 0.0
   var background = "#111827", backgroundOpacity = 0.82, radius = 7.0
   var border = CaptionBorder.none, borderColor = "#FFFFFF", borderWidth = 2.0
+  var speechHighlight: Bool?
+  var speechHighlightColor: String?
+  var speechHighlightLift: Bool?
+  var highlightsSpeech: Bool {
+    get { speechHighlight == true }
+    set { speechHighlight = newValue ? true : nil }
+  }
+  var spokenColor: String {
+    get { speechHighlightColor ?? "#FFD465" }
+    set { speechHighlightColor = newValue }
+  }
+  var liftsSpokenWord: Bool {
+    get { speechHighlightLift == true }
+    set { speechHighlightLift = newValue ? true : nil }
+  }
   var valid: Bool {
     (12...180).contains(fontSize) && (0...16).contains(outlineWidth)
       && (0...1).contains(backgroundOpacity) && (0...60).contains(radius)
@@ -905,6 +929,7 @@ struct Project: Codable, Equatable {
         (0...3).contains(c.volume), (1...5).contains(c.scale), (-360...360).contains(c.angle),
         (0...maxFrames).contains(c.audioFadeInFrames ?? 0), (0...maxFrames).contains(c.audioFadeOutFrames ?? 0),
         c.audioLoop == nil || c.kind == .audio,
+        c.captionSpeech == nil || (c.kind == .caption && c.captionSpeech?.valid == true),
         (0...1).contains(c.denoise),
         (0...maxFrames).contains(c.entryFrames), (0...maxFrames).contains(c.exitFrames),
         (0...64).contains(c.lensBorderWidth ?? Clip.defaultLensBorderWidth),
@@ -1073,7 +1098,7 @@ struct Project: Codable, Equatable {
       let before = join.before, after = join.after
       let style = after.transitionStyle
       let span = join.range
-      guard style == .dissolve || style == .comparison else { continue }
+      guard style == .dissolve || style == .comparison || style == .circleWipe else { continue }
       // Borrowed handles of a contiguous source decode the same picture on
       // both sides. Sample only the authored side of the edit for each image.
       guard before.end == join.frame, after.start == join.frame,

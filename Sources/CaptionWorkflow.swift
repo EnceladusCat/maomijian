@@ -69,7 +69,16 @@ extension Project {
       let second = clips.firstIndex(where: { $0.id == secondID && $0.kind == .caption }),
       clips[first].end <= clips[second].start else { return }
     let next = clips[second]
-    clips[first].text = Self.joinCaptionText(body ?? clips[first].text, next.text)
+    let original = clips[first]
+    let joined = Self.joinCaptionText(body ?? original.text, next.text)
+    clips[first].captionSpeech = nil
+    clips[first].text = joined
+    if (body ?? original.text) == original.text,
+      let timing = original.alignedCaptionSpeech, let upcoming = next.alignedCaptionSpeech
+    {
+      clips[first].captionSpeech = timing.appending(upcoming, firstLength: original.length,
+        nextStart: next.start - original.start, text: joined)
+    }
     let mergedTranslation = Self.joinCaptionText(translation ?? clips[first].captionTranslation ?? "",
                                                   next.captionTranslation ?? "")
     clips[first].captionTranslation = mergedTranslation.isEmpty ? nil : mergedTranslation

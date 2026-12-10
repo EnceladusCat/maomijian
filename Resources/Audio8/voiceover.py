@@ -119,12 +119,15 @@ def synthesize(model, request, progress, voice_folder, fallback="zh", decoder_gr
             preparation = files.enter_context(ThreadPoolExecutor(max_workers=1))
 
             def decoder_factory(path, _threads):
+                # The prepared graph lowers setup time on short jobs. Longer
+                # batches had a lower resident peak with the original loader.
                 future = preparation.submit(prepare_decoder, path, 2 if cores >= 8 and workers <= 4 else 1,
-                                            Path(decoder_graph), Path(decoder_weights))
+                                            Path(decoder_graph), Path(decoder_weights), use_prepared=len(entries) <= 4)
                 return DeferredDecoder(future)
 
         runtime = ArkTtsRuntime(model, voice_folder.parent if voice_folder else model,
-                                precision="int8", threads=threads, decoder_factory=decoder_factory)
+                                precision="int8", threads=threads, decoder_factory=decoder_factory,
+                                compact_attention=len(entries) >= 8)
         if voice_folder:
             voice = voice_folder.name
         else:

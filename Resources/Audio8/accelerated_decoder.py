@@ -53,7 +53,30 @@ def _replace_convolutions(graph, onnx):
     return count
 
 
-def prepare_decoder(source, threads, graph_file, weights_file):
+def _prepared_session(source, settings, providers):
+    import gzip
+    import hashlib
+
+    import onnx
+    import onnxruntime as ort
+    from model_loading import load_external_graph
+
+    graph = Path(__file__).with_name("decoder-graph.onnx.gz")
+    if not graph.is_file():
+        return None
+    data = gzip.decompress(graph.read_bytes())
+    model = onnx.load_model_from_string(data)
+    metadata = {item.key: item.value for item in model.metadata_props}
+    with source.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if metadata.get("source_sha256") != digest or metadata.get("onnxruntime") != ort.__version__:
+        return None
+
+    settings.register_custom_ops_library(str(LIBRARY))
+    return load_external_graph(model, source, settings, providers)
+
+
+def prepare_decoder(source, threads, graph_file, weights_file, *, use_prepared=True):
     from arktts_runtime.runtime import _session
     import onnxruntime as ort
 
@@ -67,6 +90,14 @@ def prepare_decoder(source, threads, graph_file, weights_file):
         return settings
 
     providers = ["CPUExecutionProvider"]
+    if use_prepared:
+        try:
+            prepared = _prepared_session(source, options(), providers)
+            if prepared is not None:
+                return prepared
+        except Exception as error:
+            print(f"Audio8 prepared decoder unavailable: {error}", file=sys.stderr)
+
     try:
         import onnx
 
