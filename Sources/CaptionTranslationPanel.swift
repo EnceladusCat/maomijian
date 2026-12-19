@@ -11,6 +11,7 @@ struct CaptionTranslationPanel: View {
   let apply: (CaptionTranslationMode, [UUID: String]) -> Bool
   @State private var source: CaptionLanguage
   @State private var target: CaptionLanguage
+  @State private var technology: Bool
   @State private var mode = CaptionTranslationMode.bilingual
   @State private var engine = Engine.checking
   @State private var checkedPair: SubtitleTranslationPair?
@@ -18,6 +19,9 @@ struct CaptionTranslationPanel: View {
   @State private var translated: [String]?
   @State private var finished = 0
   @State private var previewIndex = 0
+  @State private var longSentences = [CaptionSentence]()
+  @State private var sentenceIndex = 0
+  @State private var reviewingSentence = false
   @State private var error: String?
 
   init(
@@ -27,11 +31,15 @@ struct CaptionTranslationPanel: View {
     self.lines = lines
     self.close = close
     self.apply = apply
+    _technology = State(initialValue: EnglishChineseCaptions.detectsTechnology(lines.map(\.text)))
     _source = State(initialValue: source)
     _target = State(initialValue: source == .english ? .mandarin : .english)
   }
 
   private var pair: SubtitleTranslationPair { .init(source: source, target: target) }
+  private var englishToChinese: Bool {
+    source == .english && (target == .mandarin || target == .traditional)
+  }
   private var canStart: Bool { checkedPair == pair && (engine == .script || engine == .system) }
 
   var body: some View {
@@ -56,12 +64,67 @@ struct CaptionTranslationPanel: View {
       }.disabled(job != nil)
       PanelSegments(title: L("字幕模式"), options: CaptionTranslationMode.allCases,
         selection: $mode, tint: UI.mint) { $0.title }
+      if englishToChinese {
+        HStack {
+          if translated != nil && !longSentences.isEmpty {
+            Button {
+              sentenceIndex = longSentences.firstIndex { $0.range.upperBound > previewIndex } ?? 0
+              reviewingSentence = true
+            } label: {
+              Label(L("长句校对"), systemImage: "text.alignleft").foregroundStyle(UI.mint)
+            }.buttonStyle(.borderless)
+              .popover(isPresented: $reviewingSentence) { sentenceReview }
+          } else {
+            Label(L("按整句翻译"), systemImage: "text.alignleft").foregroundStyle(UI.mint)
+          }
+          Spacer()
+          Toggle(L("AI 技术术语"), isOn: $technology).disabled(job != nil || translated != nil)
+        }.font(.caption)
+      }
       preview
       footer
     }
-    .padding(18).frame(width: 478, height: 392).background(UI.panel)
+    .padding(18).frame(width: 478, height: 428).background(UI.panel)
     .background { nativeTranslation }
     .task(id: pair) { await chooseEngine(for: pair) }
+  }
+
+  @ViewBuilder private var sentenceReview: some View {
+    if longSentences.indices.contains(sentenceIndex) {
+      let sentence = longSentences[sentenceIndex]
+      VStack(alignment: .leading, spacing: 12) {
+        HStack {
+          Text(L("长句校对")).font(.headline)
+          Spacer()
+          Button { sentenceIndex -= 1 } label: {
+            Image(systemName: "chevron.left").frame(width: 24, height: 20)
+          }.disabled(sentenceIndex == 0).accessibilityLabel(L("上一句"))
+          Text("\(sentenceIndex + 1) / \(longSentences.count)").monospacedDigit().foregroundStyle(UI.muted)
+          Button { sentenceIndex += 1 } label: {
+            Image(systemName: "chevron.right").frame(width: 24, height: 20)
+          }.disabled(sentenceIndex + 1 == longSentences.count).accessibilityLabel(L("下一句"))
+          Button(L("完成")) { reviewingSentence = false }.buttonStyle(QuietButton())
+        }
+        ScrollView {
+          VStack(alignment: .leading, spacing: 10) {
+            Text(sentence.source.joined(separator: " ")).font(.body).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            ForEach(sentence.range, id: \.self) { index in
+              VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                  Text(tc(lines[index].start)).monospacedDigit()
+                  Text(lines[index].text).fixedSize(horizontal: false, vertical: true)
+                }.font(.caption).foregroundStyle(UI.muted)
+                TextField(L("编辑译文"), text: Binding(
+                  get: { translated?[index] ?? "" },
+                  set: { translated?[index] = $0; previewIndex = index }
+                ), axis: .vertical).lineLimit(1...4).foregroundStyle(UI.mint)
+              }
+            }
+          }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 6)
+        }.id(sentenceIndex)
+      }.padding(16).frame(width: 460, height: 380).background(UI.panel)
+    }
   }
 
   private func languagePicker(
@@ -164,6 +227,7 @@ struct CaptionTranslationPanel: View {
 
   @MainActor private func chooseEngine(for pair: SubtitleTranslationPair) async {
     translated = nil
+    longSentences = []
     error = nil
     previewIndex = 0
     engine = .checking
@@ -220,41 +284,49 @@ struct CaptionTranslationPanel: View {
           ? SubtitleTranslator.convertScript(
               lines.map(\.text), pair: .init(source: .traditional, target: .mandarin))
           : lines.map(\.text)
-        let passages = CaptionTranslationPassage.make(from: lines, source: source)
-        var result = [String](repeating: "", count: lines.count)
-        for start in stride(from: 0, to: passages.count, by: 12) {
-          try Task.checkCancellation()
-          let batch = passages[start..<min(start + 12, passages.count)]
-          let contextual = batch.enumerated().compactMap { offset, passage -> TranslationSession.Request? in
-            guard let text = passage.taggedSource else { return nil }
-            return .init(sourceText: text, clientIdentifier: String(start + offset))
-          }
-          if !contextual.isEmpty {
-            for response in try await session.translations(from: contextual) {
-              guard let index = response.clientIdentifier.flatMap(Int.init), batch.indices.contains(index),
-                let parts = passages[index].unpack(response.targetText) else { continue }
-              for (cue, text) in zip(passages[index].indices, parts) { result[cue] = text }
-            }
-          }
-          let missing = batch.flatMap { $0.indices }.filter { result[$0].isEmpty }
-          if !missing.isEmpty {
-            let requests = missing.map { TranslationSession.Request(
-              sourceText: source[$0], clientIdentifier: String($0)) }
-            for response in try await session.translations(from: requests) {
-              if let index = response.clientIdentifier.flatMap(Int.init), result.indices.contains(index) {
-                result[index] = response.targetText
-              }
-            }
+        var result: [String]
+        if englishToChinese {
+          result = try await EnglishChineseCaptions(technology: technology).translate(lines, session: session) { count in
+            if job == id { finished = count }
           }
           guard job == id, !Task.isCancelled else { return }
-          finished = batch.last?.indices.upperBound ?? finished
-        }
-        if pair.target == .english, pair.source == .mandarin || pair.source == .traditional {
-          for passage in passages {
-            let context = source[passage.indices].joined(separator: " ")
-            for index in passage.indices {
-              result[index] = CaptionTranslationPassage.refineEnglish(
-                result[index], original: source[index], context: context)
+        } else {
+          let passages = CaptionTranslationPassage.make(from: lines, source: source)
+          result = [String](repeating: "", count: lines.count)
+          for start in stride(from: 0, to: passages.count, by: 12) {
+            try Task.checkCancellation()
+            let batch = passages[start..<min(start + 12, passages.count)]
+            let contextual = batch.enumerated().compactMap { offset, passage -> TranslationSession.Request? in
+              guard let text = passage.taggedSource else { return nil }
+              return .init(sourceText: text, clientIdentifier: String(start + offset))
+            }
+            if !contextual.isEmpty {
+              for response in try await session.translations(from: contextual) {
+                guard let index = response.clientIdentifier.flatMap(Int.init), batch.indices.contains(index),
+                  let parts = passages[index].unpack(response.targetText) else { continue }
+                for (cue, text) in zip(passages[index].indices, parts) { result[cue] = text }
+              }
+            }
+            let missing = batch.flatMap { $0.indices }.filter { result[$0].isEmpty }
+            if !missing.isEmpty {
+              let requests = missing.map { TranslationSession.Request(
+                sourceText: source[$0], clientIdentifier: String($0)) }
+              for response in try await session.translations(from: requests) {
+                if let index = response.clientIdentifier.flatMap(Int.init), result.indices.contains(index) {
+                  result[index] = response.targetText
+                }
+              }
+            }
+            guard job == id, !Task.isCancelled else { return }
+            finished = batch.last?.indices.upperBound ?? finished
+          }
+          if pair.target == .english, pair.source == .mandarin || pair.source == .traditional {
+            for passage in passages {
+              let context = source[passage.indices].joined(separator: " ")
+              for index in passage.indices {
+                result[index] = CaptionTranslationPassage.refineEnglish(
+                  result[index], original: source[index], context: context)
+              }
             }
           }
         }
@@ -262,6 +334,7 @@ struct CaptionTranslationPanel: View {
           result = try SubtitleTranslator.convertScript(result, pair: .init(source: .mandarin, target: .traditional))
         }
         _ = try SubtitleTranslationLine.replacements(for: lines, translated: result)
+        if englishToChinese { longSentences = CaptionSentence.group(lines).filter { $0.range.count >= 3 } }
         translated = result
       } catch {
         if job == id, !Task.isCancelled { self.error = error.localizedDescription }

@@ -234,9 +234,7 @@ struct Inspector: View {
 
   @ViewBuilder private func visualProperties(_ c: Clip) -> some View {
     SectionName(name: L("变换"))
-    NumberRow(label: L("素材缩放"), value: c.displayScale * 100, range: 5...800, unit: "%") { v in
-      e.edit(c.id) { $0.visualScale = v / 100 }
-    }
+    MediaScaleControls(editor: e, clip: c, scaling: e.mediaScaling).id(c.id)
     HStack {
       Tool(symbol: "rotate.left", label: L("向左旋转 90°")) {
         e.edit(c.id) { $0.angle = ($0.angle - 90).truncatingRemainder(dividingBy: 360) }

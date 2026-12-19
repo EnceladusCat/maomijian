@@ -362,6 +362,7 @@ final class Editor: ObservableObject {
   let imageEnhancement = ImageEnhancement()
   let recentProjects = RecentProjects()
   let transport = Transport(), player = AVPlayer()
+  let mediaScaling = MediaScaling()
   let liveCanvas = LiveCanvasPreview()
   let readbackPreview = ReadbackPreview()
   let scrubPreview = ScrubPreview()
@@ -1927,16 +1928,22 @@ final class Editor: ObservableObject {
     return Array((terms + CaptionGlossary(p.captionGlossary).recognitionTerms).prefix(100))
   }
 
-  func alignCaptionHighlights(language: CaptionLanguage, selection: Bool, report: @escaping (String) -> Void) {
+  func captionsForSpeechAlignment(in audio: Range<Int>, selectedOnly: Bool = false) -> [Clip] {
+    let selected = selectedOnly ? Set(selectedIDs) : nil
+    return p.clips.filter { clip in
+      clip.kind == .caption && (selected?.contains(clip.id) ?? true)
+        && !clip.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && clip.start < audio.upperBound && clip.end > audio.lowerBound
+    }
+  }
+
+  func alignCaptionHighlights(
+    language: CaptionLanguage, selection: Bool, selectedCaptionsOnly: Bool = false,
+    report: @escaping (String) -> Void
+  ) {
     let audioID = selection ? captionAudioSelection?.id : nil
     guard !selection || audioID != nil, let (audio, offset) = captionAudio(audioID) else { return }
-    let selected = Set(selectedIDs)
-    let existing = p.clips.filter { $0.kind == .caption }
-    let targeted = existing.filter { selected.contains($0.id) }
-    let captions = (targeted.isEmpty ? existing : targeted).filter {
-      !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        && $0.start < offset + audio.duration && $0.end > offset
-    }
+    let captions = captionsForSpeechAlignment(in: offset..<offset + audio.duration, selectedOnly: selectedCaptionsOnly)
     guard let first = captions.map(\.start).min(), let last = captions.map(\.end).max() else {
       error = L("这段音频范围内没有可以对齐的字幕。")
       return
@@ -1952,25 +1959,22 @@ final class Editor: ObservableObject {
           self.error = L("音频时间线已更改，请重新对齐口播高亮。")
           return
         }
-        let matches = Dictionary(uniqueKeysWithValues: aligned.map { ($0.id, $0) })
-        let updates = self.p.clips.compactMap { clip -> (UUID, CaptionSpeechTiming)? in
-          guard let match = matches[clip.id], let timing = match.captionSpeech,
-            clip.kind == .caption, clip.start == match.start, clip.length == match.length,
-            clip.text.utf16.elementsEqual(match.text.utf16) else { return nil }
-          return (clip.id, timing)
-        }
-        guard !updates.isEmpty else {
+        let timings = CaptionSpeechAlignment.updates(for: self.p.clips, from: aligned)
+        guard !timings.isEmpty else {
           self.error = L("没有找到可以可靠对齐的口播，请检查语言或音频来源。")
           return
         }
-        let timings = Dictionary(uniqueKeysWithValues: updates)
         self.change { project in
           for index in project.clips.indices {
             if let timing = timings[project.clips[index].id] { project.clips[index].captionSpeech = timing }
           }
         }
-        let skipped = captions.count - updates.count
-        let summary = L("已对齐 \(updates.count) 条字幕")
+        // Only report the timings that survived project validation.
+        guard self.p.clips.allSatisfy({ clip in
+          timings[clip.id].map { clip.captionSpeech == $0 } ?? true
+        }) else { return }
+        let skipped = captions.count - timings.count
+        let summary = L("已对齐 \(timings.count) 条字幕")
           + (skipped > 0 ? L("，跳过 \(skipped) 条") : "")
         self.status = summary
         report(summary)
@@ -1984,7 +1988,8 @@ final class Editor: ObservableObject {
     let id = selection ? captionAudioSelection?.id : nil
     guard !selection || id != nil, let (audio, offset) = captionAudio(id) else { return }
     let generation = generation
-    automaticCaptions.start(project: audio, offset: offset, language: language, terms: captionRecognitionTerms) {
+    automaticCaptions.start(project: audio, offset: offset, language: language, terms: captionRecognitionTerms,
+      overrides: CaptionGlossary(p.captionGlossary).correctionSources) {
       [weak self] result in
       guard let self, self.generation == generation else { return }
       switch result {
@@ -2088,7 +2093,7 @@ final class Editor: ObservableObject {
     let lines = SubtitleTranslationLine.snapshot(in: p)
     guard !lines.isEmpty else { return }
     let sheet = NSPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 478, height: 392),
+      contentRect: NSRect(x: 0, y: 0, width: 478, height: 428),
       styleMask: [.titled], backing: .buffered, defer: false)
     sheet.title = L("翻译字幕")
     sheet.appearance = NSAppearance(named: .darkAqua)
@@ -2166,8 +2171,19 @@ final class Editor: ObservableObject {
     guard let first = captions.min(by: { $0.start < $1.start }), captions.allSatisfy({ $0.kind == .caption })
     else { return }
     change { project in
+      let existingTimings = Dictionary(project.clips.compactMap { clip in
+        clip.alignedCaptionSpeech.map { (CaptionSpeechCue(clip), $0) }
+      }, uniquingKeysWith: { first, _ in first })
       project.clips.removeAll { $0.kind == .caption }
-      project.clips.append(contentsOf: captions)
+      project.clips.append(contentsOf: captions.map { caption in
+        var replacement = caption
+        if let timing = existingTimings[CaptionSpeechCue(caption)],
+          timing.text.utf16.elementsEqual(caption.text.utf16)
+        {
+          replacement.captionSpeech = timing
+        }
+        return replacement
+      })
       project.clearSingletonGroups()
     }
     guard p.clips.contains(where: { $0.id == first.id }) else { return }

@@ -9,6 +9,8 @@ struct CaptionReview: View {
   @State private var lines: [Clip]
   @State private var find = ""
   @State private var replacement = ""
+  @State private var searchTranslation = false
+  @State private var correcting = false
   @State private var feedback = ""
   @State private var replacingFile = false
   @State private var readingFile = false
@@ -32,7 +34,26 @@ struct CaptionReview: View {
   private var bilingual: Bool { lines.contains { $0.captionTranslation != nil } }
 
   private var matches: [Int] {
-    lines.indices.filter { find.isEmpty || lines[$0].text.range(of: find, options: .caseInsensitive) != nil }
+    lines.indices.filter { find.isEmpty || searchableText($0).range(of: find, options: .caseInsensitive) != nil }
+  }
+
+  private func searchableText(_ index: Int) -> String {
+    searchTranslation ? lines[index].captionTranslation ?? "" : lines[index].text
+  }
+
+  private func refineTranslations(traditional: Bool) {
+    let snapshot = lines
+    correcting = true
+    Task {
+      let changes = await Task.detached(priority: .userInitiated) {
+        EnglishChineseCaptions(technology: true).corrections(in: snapshot, traditional: traditional)
+      }.value
+      for (index, text) in changes { lines[index].captionTranslation = text }
+      feedback = L("已修改 \(changes.count) 条字幕")
+      find = ""
+      searchTranslation = true
+      correcting = false
+    }
   }
 
   private func replaceAll() {
@@ -40,9 +61,10 @@ struct CaptionReview: View {
     let found = matches
     var count = 0
     for index in found {
-      let text = lines[index].text.replacingOccurrences(of: find, with: replacement, options: .caseInsensitive)
-      guard text != lines[index].text else { continue }
-      lines[index].text = text
+      let text = searchableText(index).replacingOccurrences(of: find, with: replacement, options: .caseInsensitive)
+      guard text != searchableText(index) else { continue }
+      if searchTranslation { lines[index].captionTranslation = text.isEmpty ? nil : text }
+      else { lines[index].text = text }
       count += 1
     }
     feedback = L("已修改 \(count) 条字幕")
@@ -57,6 +79,7 @@ struct CaptionReview: View {
       case .success(let captions):
         lines = captions.sorted { $0.start < $1.start }
         replacingFile = true
+        searchTranslation = false
         find = ""
         replacement = ""
         feedback = ""
@@ -71,6 +94,12 @@ struct CaptionReview: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
+        if bilingual || searchTranslation {
+          Picker("", selection: $searchTranslation) {
+            Text(L("正文")).tag(false)
+            Text(L("译文")).tag(true)
+          }.labelsHidden().pickerStyle(.segmented).frame(width: 112)
+        }
         TextField(L("查找字幕"), text: $find)
         TextField(L("替换为"), text: $replacement)
         Button(L("全部替换"), action: replaceAll).disabled(find.isEmpty || matches.isEmpty)
@@ -105,6 +134,16 @@ struct CaptionReview: View {
         Button(action: replaceFromSRT) {
           Label(L("替换 SRT…"), systemImage: "doc.badge.arrow.up")
         }.buttonStyle(QuietButton()).disabled(readingFile)
+        if bilingual {
+          Menu {
+            Button(L("简体中文")) { refineTranslations(traditional: false) }
+            Button(L("繁体中文")) { refineTranslations(traditional: true) }
+          } label: {
+            Text(L("校正 AI 术语"))
+          }.fixedSize().disabled(readingFile)
+            .help(L("按英文原文校正中文译文中的 AI 术语并统一简繁，应用校对前可取消。"))
+        }
+        if correcting { ProgressView().controlSize(.small) }
         Spacer()
         Button(L("取消"), action: cancel).buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
         Button(replacingFile ? L("应用替换") : L("应用校对")) {
@@ -120,7 +159,7 @@ struct CaptionReview: View {
         Text(readingFile ? L("正在读取字幕…") : L("应用后，将按 SRT 的正文和时间码替换工程中的全部字幕。"))
           .font(.caption).foregroundStyle(UI.muted)
       }
-    }.padding(16).frame(width: 680, height: 476).background(UI.panel)
+    }.padding(16).frame(width: 680, height: 476).background(UI.panel).disabled(correcting)
   }
 
   private func stamp(_ frame: Int) -> String {

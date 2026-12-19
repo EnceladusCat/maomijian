@@ -1,5 +1,15 @@
 import Foundation
 
+struct CaptionSpeechCue: Hashable {
+  let span: Range<Int>
+  let text: String
+
+  init(_ caption: Clip) {
+    span = caption.start..<caption.end
+    text = caption.text
+  }
+}
+
 struct CaptionSpeechHighlight: Equatable {
   var prefix = 0
   var liftedRange: Range<Int>?

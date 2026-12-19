@@ -71,6 +71,13 @@ struct CaptionPanel: View {
     let text = terms.trimmingCharacters(in: .whitespacesAndNewlines)
     e.change { $0.captionTerms = text.isEmpty ? nil : text }
   }
+  private func alignSpeech(selectedOnly: Bool = false) {
+    saveTerms()
+    alignmentFeedback = ""
+    e.alignCaptionHighlights(language: language, selection: selection, selectedCaptionsOnly: selectedOnly) {
+      alignmentFeedback = $0
+    }
+  }
   private func bind<T>(_ key: WritableKeyPath<CaptionStyle, T>) -> Binding<T> {
     Binding(
       get: { style[keyPath: key] },
@@ -192,16 +199,22 @@ struct CaptionPanel: View {
         }.buttonStyle(PrimaryButton())
           .disabled(selection ? e.captionAudioSelection == nil : !e.canExportAudio)
         if captions.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-          Button {
-            saveTerms()
-            alignmentFeedback = ""
-            e.alignCaptionHighlights(language: language, selection: selection) { alignmentFeedback = $0 }
-          } label: {
-            Label(L("对齐口播高亮"), systemImage: "waveform.badge.magnifyingglass")
-              .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-          }.buttonStyle(QuietButton())
+          HStack(spacing: 3) {
+            Button { alignSpeech() } label: {
+              Label(L("对齐口播高亮"), systemImage: "waveform.badge.magnifyingglass")
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            }.buttonStyle(QuietButton())
+              .help(L("为音频范围内的全部字幕补充口播时间。"))
+            if captions.contains(where: { e.selectedIDs.contains($0.id) }) {
+              Menu {
+                Button(L("仅对齐所选字幕")) { alignSpeech(selectedOnly: true) }
+              } label: {
+                Image(systemName: "ellipsis.circle")
+              }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel(L("对齐范围"))
+            }
+          }
             .disabled(selection ? e.captionAudioSelection == nil : !e.canExportAudio)
-            .help(L("为所选字幕补充口播时间。未选字幕时处理全部。"))
           if !alignmentFeedback.isEmpty {
             Text(alignmentFeedback).font(.caption).foregroundStyle(UI.muted)
           }
@@ -270,8 +283,9 @@ struct CaptionPanel: View {
     if style.highlightsSpeech {
       color(L("口播高亮颜色"), \.spokenColor)
       Toggle(L("当前词上浮"), isOn: bind(\.liftsSpokenWord))
-      if !captions.contains(where: { $0.alignedCaptionSpeech != nil }) {
-        Text(L("可在「生成」中使用「对齐口播高亮」。"))
+      let missing = captions.lazy.filter { $0.alignedCaptionSpeech == nil }.count
+      if missing > 0 {
+        Text(L("还有 \(missing) 条字幕缺少口播时间，可在「生成」中对齐。"))
           .font(.caption).foregroundStyle(UI.muted)
       }
     }

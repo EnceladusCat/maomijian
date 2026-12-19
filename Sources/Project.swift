@@ -140,9 +140,10 @@ enum BuiltInSound: String, CaseIterable {
   case shatter = "SHATTER"
   case glitch = "GLITCH"
   case legacyWoosh = "WOOSH"
-  case woosh = "WOOSH_SHORT"
-  static var library: [Self] { allCases.filter { $0 != .legacyWoosh } }
-  var name: String { self == .woosh ? "WOOSH" : rawValue }
+  case legacyShortWoosh = "WOOSH_SHORT"
+  case woosh = "WOOSH_300MS"
+  static var library: [Self] { allCases.filter { $0 != .legacyWoosh && $0 != .legacyShortWoosh } }
+  var name: String { self == .woosh || self == .legacyShortWoosh ? "WOOSH" : rawValue }
   var frames: Int {
     switch self {
     case .pop: return 8
@@ -152,7 +153,8 @@ enum BuiltInSound: String, CaseIterable {
     case .shatter: return 37
     case .glitch: return 15
     case .legacyWoosh: return 24
-    case .woosh: return 12
+    case .legacyShortWoosh: return 12
+    case .woosh: return 9
     }
   }
   var title: String {
@@ -163,7 +165,7 @@ enum BuiltInSound: String, CaseIterable {
     case .meow: return L("猫叫")
     case .shatter: return L("碎裂")
     case .glitch: return L("电子故障")
-    case .legacyWoosh, .woosh: return L("转场风声")
+    case .legacyWoosh, .legacyShortWoosh, .woosh: return L("转场风声")
     }
   }
   var url: URL? { Bundle.main.url(forResource: "FX_" + rawValue, withExtension: "wav") }
@@ -1363,7 +1365,35 @@ enum SRT {
       result.append(c)
     }
     guard !result.isEmpty else { throw EditError.message(L("字幕文件为空。")) }
+    separateBilingualLines(&result)
     return result
+  }
+
+  // SRT has no language metadata. Require a consistent two-line pattern
+  // across the file before treating a hard wrap as a second language.
+  private static func separateBilingualLines(_ clips: inout [Clip]) {
+    let pairs = clips.map { $0.text.components(separatedBy: "\n") }
+    func script(_ line: String) -> Int {
+      if line.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) { return 1 }
+      if line.contains(where: { $0.isASCII && $0.isLetter }) { return -1 }
+      return 0
+    }
+    var direction = 0
+    for pair in pairs where pair.count == 2 && !pair[0].isEmpty && !pair[1].isEmpty {
+      let a = script(pair[0])
+      if a != 0 && script(pair[1]) == -a { direction += a }
+    }
+    guard abs(direction) >= 2, abs(direction) * 5 >= clips.count * 4 else { return }
+    for i in clips.indices where pairs[i].count == 2 {
+      let pair = pairs[i]
+      guard !pair[0].isEmpty, !pair[1].isEmpty else { continue }
+      // In strongly bilingual files names, numbers or acronyms can be the
+      // entire translation. Keep those rows in the same columns too.
+      if abs(direction) * 20 < clips.count * 19,
+        script(pair[0]) * direction <= 0 || script(pair[1]) * direction >= 0 { continue }
+      clips[i].text = pair[0]
+      clips[i].captionTranslation = pair[1]
+    }
   }
   static func write(_ clips: [Clip]) -> String {
     func stamp(_ f: Int) -> String {

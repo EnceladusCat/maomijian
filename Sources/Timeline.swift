@@ -83,8 +83,8 @@ struct Timeline: View {
   @ObservedObject var waveforms: WaveformStore
   @State private var groupOffset: CGFloat = 0
   @StateObject private var alignment = AlignmentState()
-  @State private var zoom = 1.0
-  @State private var first = 0.0
+  @Binding var zoom: Double
+  @Binding var first: Double
   @State private var laneFrames = [String: CGRect]()
   @GestureState private var trackDrop: TrackDrop?
   private let marqueeSpace = "timelineMarquee"

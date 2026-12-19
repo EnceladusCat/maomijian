@@ -21,6 +21,7 @@ enum CaptionSegmentation {
     let hard: Bool
   }
 
+  static let maximumEnglishCharacters = 85
   private static let preferredWidth = 15.0
   private static let maximumWidth = 20.0
   private static let maximumSeconds = 5.5
@@ -71,20 +72,40 @@ enum CaptionSegmentation {
   private static let comparisonPhrase = try! NSRegularExpression(
     pattern: #"(?:和|跟|与|與|像)\h*[\p{L}\p{N}\h]{1,18}?(?:一样|一樣|相同|类似|類似)"#)
 
+  private static let englishUnits = try! NSRegularExpression(
+    pattern: #"(?i)\b\d+(?:[.,]\d+)*\h*(?:fps|[kmgt]?hz|[kmgt]?b(?:ps)?|mph|km/h|kg|km|cm|mm|ms|px|dpi|percent|million|billion|trillion|dollars?|times|x)\b|\b(?:Mr|Mrs|Ms|Dr|Prof)\.\h+[A-Za-z]+\b|\b[A-Za-z]+(?:['’-][A-Za-z]+)+\b"#)
+  private static let englishGroups = try! NSRegularExpression(
+    pattern: #"(?i)\b(?:open ai|deep mind|(?:Gemini|GPT|Claude|Llama)\s+\d+(?:\.\d+)*(?:\s+(?:Pro|Flash|Neon|Mini|Max))?|artificial intelligence|machine learning|(?:large )?language models?|(?:AI|frontier) models?|(?:a lot|kind|sort|one|out|because|instead) of|as (?:well|much) as|going to|have to|[0-9]+ (?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))\b"#)
+  static let incompleteEnglish: Set<String> = [
+    "a", "an", "the", "of", "in", "to", "and", "with", "my", "our", "your", "their", "his", "her",
+    "for", "on", "or", "by", "from", "at", "if", "because", "is", "are", "was", "were", "have", "has",
+    "i", "we", "you", "they", "he", "she", "it’s", "it's", "there's", "there’s", "can", "will", "would",
+    "should", "could", "than", "every", "very", "just", "don't", "didn't", "that", "but", "into",
+    "this", "its", "some", "any", "another", "each", "these", "those", "not", "even", "quite", "pretty",
+    "i'm", "i've", "we're", "we've", "they're", "you're", "he's", "she's", "doesn't", "can't", "won't",
+  ]
+  private static let englishClauses: Set<String> = [
+    "and", "but", "or", "when", "where", "which", "because", "while", "although", "if", "then", "so",
+  ]
+
   private static let punctuationWithoutSpace = Set("，。！？；：、,.!?;:）)】]》」』")
 
   static func captions(
     _ segments: [RecognizedSpeech], offset: Int, duration: Int,
-    language: String, terms: [String] = []
+    language: String, terms: [String] = [], titles: [String] = [], overrides: [String] = []
   ) -> [Clip] {
-    let glyphs = timeline(segments, duration: duration)
+    let english = language.hasPrefix("en")
+    var glyphs = timeline(segments, duration: duration, english: english)
+    if english {
+      glyphs = corrected(glyphs, terms: terms, titles: titles, overrides: overrides)
+    }
     guard !glyphs.isEmpty else { return [] }
     let text = String(glyphs.map(\.value))
     guard text.count == glyphs.count else { return [] }
     var widths = [0.0]
     for glyph in glyphs { widths.append(widths.last! + glyph.width) }
     let boundaries = boundaries(in: text, glyphs: glyphs, widths: widths, language: language, terms: terms)
-    let ranges = cues(in: glyphs, boundaries: boundaries, widths: widths)
+    let ranges = cues(in: glyphs, boundaries: boundaries, widths: widths, english: english)
     var entries = [Clip]()
     for range in ranges {
       let first = max(entries.last.map { $0.end - offset } ?? 0, frame(glyphs[range.lowerBound].start, duration))
@@ -114,14 +135,54 @@ enum CaptionSegmentation {
       if timed && !steps.isEmpty { caption.captionSpeech = CaptionSpeechTiming(text: text, steps: steps) }
       entries.append(caption)
     }
+    // Use available silence for brief responses without moving a word onset
+    // or covering the next speaker.
+    if english {
+      for i in entries.indices {
+        let limit = i + 1 < entries.count ? entries[i + 1].start : offset + duration
+        let current = entries[i].length
+        let reading = Int(ceil(Double(entries[i].text.count * fps) / 20))
+        let desired = max(fps / 2, min(current + fps / 4, reading))
+        if desired > current { entries[i].length = min(desired, limit - entries[i].start) }
+      }
+    }
     return entries
+  }
+
+  private static func corrected(
+    _ glyphs: [TimedCharacter], terms: [String], titles: [String], overrides: [String]
+  ) -> [TimedCharacter] {
+    let source = String(glyphs.map(\.value))
+    guard source.count == glyphs.count else { return glyphs }
+    let edits = EnglishCaptionCorrection.edits(in: source, terms: terms, titles: titles, overrides: overrides)
+    guard !edits.isEmpty else { return glyphs }
+    var result = [TimedCharacter]()
+    var cursor = 0
+    for edit in edits {
+      let spans = glyphs[edit.range].split { $0.value.isWhitespace }
+      guard spans.count == edit.words.count, zip(spans, spans.dropFirst()).allSatisfy({
+        $1.first!.start - $0.last!.end < 0.45
+      }) else { continue }
+      result += glyphs[cursor..<edit.range.lowerBound]
+      for (part, word) in zip(spans, edit.words) {
+        let start = part.first!.start, span = (part.last!.end - start) / Double(word.count)
+        for (index, letter) in word.enumerated() {
+          let original = part[part.startIndex + index * part.count / word.count]
+          result.append(TimedCharacter(value: letter, start: start + Double(index) * span,
+            end: start + Double(index + 1) * span, speechStart: original.speechStart))
+        }
+      }
+      cursor = edit.range.upperBound
+    }
+    result += glyphs[cursor...]
+    return result
   }
 
   private static func frame(_ seconds: Double, _ duration: Int) -> Int {
     Int(bound(seconds * Double(fps), 0, Double(duration)).rounded())
   }
 
-  private static func timeline(_ segments: [RecognizedSpeech], duration: Int) -> [TimedCharacter] {
+  private static func timeline(_ segments: [RecognizedSpeech], duration: Int, english: Bool) -> [TimedCharacter] {
     var glyphs = [TimedCharacter]()
     let limit = Double(duration) / Double(fps)
     for piece in segments.sorted(by: { $0.start < $1.start })
@@ -129,17 +190,23 @@ enum CaptionSegmentation {
         && piece.start >= 0 && piece.start < limit && !piece.text.isEmpty
     {
       let letters = Array(piece.text.precomposedStringWithCanonicalMapping)
-      if let previous = glyphs.last, let next = letters.first,
-        asciiWordCharacter(previous.value), asciiWordCharacter(next)
+      if let previous = glyphs.last, let next = letters.first, asciiWordCharacter(next),
+        asciiWordCharacter(previous.value) || (english && (
+          "!?;,%)]”".contains(previous.value)
+          || (previous.value == "." && separatesSentences(glyphs, next: next, piece: piece))
+        ))
       {
         glyphs.append(TimedCharacter(value: " ", start: previous.end, end: piece.start, speechStart: nil))
       }
-      let span = (min(limit, piece.end) - piece.start) / Double(letters.count)
+      // Speech runs often include a separator. It must not delay the first spoken letter.
+      let leading = english ? letters.prefix(while: { $0.isWhitespace }).count : 0
+      let span = (min(limit, piece.end) - piece.start) / Double(max(1, letters.count - leading))
       for (index, value) in letters.enumerated() {
         if value.isWhitespace && (glyphs.last?.value.isWhitespace ?? true) { continue }
         let timed = TimedCharacter(
           value: value.isWhitespace ? " " : value,
-          start: piece.start + Double(index) * span, end: piece.start + Double(index + 1) * span,
+          start: piece.start + Double(max(0, index - leading)) * span,
+          end: piece.start + Double(max(0, index + 1 - leading)) * span,
           speechStart: piece.hasWordTiming ? piece.start : nil)
         if let previous = glyphs.last, !timed.value.isASCII,
           let joined = joinedGrapheme(previous.value, timed.value)
@@ -153,6 +220,19 @@ enum CaptionSegmentation {
     }
     while glyphs.last?.value.isWhitespace == true { glyphs.removeLast() }
     return glyphs
+  }
+
+  // Some recognition runs arrive without the separating space. Preserve
+  // decimals and spelled-out initials, including U.S., across run boundaries.
+  private static func separatesSentences(
+    _ glyphs: [TimedCharacter], next: Character, piece: RecognizedSpeech
+  ) -> Bool {
+    guard glyphs.count >= 2 else { return true }
+    let previous = glyphs[glyphs.count - 2].value
+    if next.isNumber && previous.isNumber { return false }
+    if previous.isUppercase && piece.text.dropFirst().first == "."
+      && (glyphs.count == 2 || !glyphs[glyphs.count - 3].value.isLetter) { return false }
+    return previous.isLetter || !piece.hasWordTiming || piece.start - glyphs[glyphs.count - 1].end >= 0.08
   }
 
   private static func asciiWordCharacter(_ c: Character) -> Bool {
@@ -212,6 +292,16 @@ enum CaptionSegmentation {
       }
     }
     let textRange = NSRange(text.startIndex..., in: text)
+    let english = language.hasPrefix("en")
+    if english {
+      for match in englishGroups.matches(in: text, range: textRange) + englishUnits.matches(in: text, range: textRange) {
+        guard let range = Range(match.range, in: text), let a = positions[range.lowerBound],
+          let b = positions[range.upperBound],
+          !(a+1..<b).contains(where: { glyphs[$0].start - glyphs[$0-1].end >= 0.6
+            || (glyphs[$0].value.isWhitespace && glyphs[$0].end - glyphs[$0].start >= 0.6) }) else { continue }
+        protect(range, allowOverflowBreak: true)
+      }
+    }
     let quantities = numbersAndUnits.matches(in: text, range: textRange)
       .compactMap { Range($0.range, in: text) }
     for range in quantities { protect(range) }
@@ -254,12 +344,21 @@ enum CaptionSegmentation {
         && asciiWordCharacter(glyphs[punctuation - 1].value) && asciiWordCharacter(right)
       let sentence = stops.contains(mark) && !internalPeriod
       let pause = max(0, glyphs[i].start - glyphs[previous].end)
+      if english && i == previous + 1 && !sentence && pause < 1.15 { continue }
       let phraseContinues = chinese && !sentence && !softStops.contains(mark) && pause < 0.6
         && (lastWordNeedsObject.contains(left) || dependentStarts.contains(right)
           || unfinishedPhrases[left]?.contains { text[..<indexes[previous + 1]].hasSuffix($0) } == true)
       let nextClause = chinese && !phraseContinues
         && clausesByInitial[right]?.contains { text[indexes[i]...].hasPrefix($0) } == true
-      let reward = (softStops.contains(mark) ? 3.4 : 0)
+      var englishReward = 0.0
+      if english && !sentence && pause < 0.6 && i > previous + 1 {
+        let before = String(text[..<indexes[previous + 1]].reversed()
+          .prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" }).reversed()).lowercased()
+        let after = text[indexes[i]...].prefix(while: { $0.isLetter }).lowercased()
+        if incompleteEnglish.contains(before.replacingOccurrences(of: "’", with: "'")) { englishReward -= 5.8 }
+        if englishClauses.contains(after) && !softStops.contains(mark) { englishReward += 2.4 }
+      }
+      let reward = englishReward + (softStops.contains(mark) ? 3.4 : 0)
         + min(pause * 9, 4.5) + (nextClause ? 4.4 : 0)
         + (beforeMetric.contains(i) ? 5.2 : 0)
         - (phraseContinues ? 7.5 : 0)
@@ -271,7 +370,7 @@ enum CaptionSegmentation {
   }
 
   private static func cues(
-    in glyphs: [TimedCharacter], boundaries: [Boundary], widths: [Double]
+    in glyphs: [TimedCharacter], boundaries: [Boundary], widths: [Double], english: Bool
   ) -> [Range<Int>] {
     var cost = [Double](repeating: .infinity, count: boundaries.count)
     var prev = [Int](repeating: 0, count: boundaries.count)
@@ -283,6 +382,32 @@ enum CaptionSegmentation {
         let start = boundaries[j].position
         let units = widths[end.previous + 1] - widths[start]
         let seconds = glyphs[end.previous].end - glyphs[start].start
+        if english {
+          let count = end.previous + 1 - start
+          if j < i - 1 && (count > maximumEnglishCharacters || seconds > 9) { break }
+          // Speech sometimes assigns the leading silence to a single word.
+          // Discount that excess for scoring only, never shift word times.
+          var readingSeconds = seconds
+          if seconds > maximumSeconds, j < i - 1 {
+            let firstEnd = boundaries[j + 1].previous
+            let firstDuration = glyphs[firstEnd].end - glyphs[start].start
+            guard firstDuration > 2, firstEnd - start < 12,
+              glyphs[start].speechStart != nil, glyphs[firstEnd].speechStart == glyphs[start].speechStart,
+              glyphs[boundaries[j + 1].position].speechStart != glyphs[start].speechStart else { continue }
+            readingSeconds -= firstDuration - 0.75
+            if readingSeconds > maximumSeconds { continue }
+          }
+          let short = pow(max(0, 1.85 - seconds), 2) * 4 + (count < 12 ? 2 : 0)
+          let fast = max(0, Double(count) - 20 * seconds)
+          let pace = fast * fast / (100 * max(0.5, seconds))
+          let length = pow(max(0, readingSeconds - 3.9), 2) + pow(Double(count - 49) / 32, 2)
+          let total = cost[j] + 5.2 + short + pace + length - end.reward
+          if total < cost[i] {
+            cost[i] = total
+            prev[i] = j
+          }
+          continue
+        }
         // Keeping an indivisible word or protected term intact can exceed the limit.
         if j < i - 1 && (units > maximumWidth + 1e-8 || seconds > maximumSeconds) { break }
         let widthPenalty = pow((units - preferredWidth) / (units < preferredWidth ? 11 : 7), 2)

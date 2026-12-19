@@ -4,6 +4,7 @@ enum CaptionIssue: String, CaseIterable, Hashable {
   case blank = "正文为空"
   case long = "字幕过长"
   case fast = "阅读时间偏短"
+  case terminology = "疑似术语误识别"
   case breakPoint = "断句可疑"
   case missingTranslation = "缺少译文"
   case repeatLine = "相邻重复"
@@ -20,6 +21,7 @@ struct TranscriptRow: Identifiable, Equatable {
   var id: ID { caption.map { .cue($0.id) } ?? .gap(span.lowerBound, span.upperBound) }
 
   static func rows(_ captions: [Clip]) -> [Self] {
+    let technology = EnglishChineseCaptions.detectsTechnology(captions.map(\.text))
     let bilingual = captions.contains { !$0.captionTranslation.orEmpty.isEmpty }
     var result = [Self]()
     var coveredUntil: Int?
@@ -29,19 +31,24 @@ struct TranscriptRow: Identifiable, Equatable {
         result.append(Self(caption: nil, span: end..<cue.start, issues: []))
       }
       let text = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      let sizes = [text, cue.captionTranslation.orEmpty].map { line in
-        line.reduce(0.0) { $0 + ($1.isWhitespace ? 0 : $1.isASCII ? 0.55 : 1) }
+      let tooLong = [text, cue.captionTranslation.orEmpty].contains { line in
+        if line.contains(where: { $0.isLetter }), line.allSatisfy({ !$0.isLetter || $0.isASCII }) {
+          return line.count > CaptionSegmentation.maximumEnglishCharacters
+        }
+        return line.reduce(0.0) { $0 + ($1.isWhitespace ? 0 : $1.isASCII ? 0.55 : 1) } > 20
       }
-      let width = sizes.max() ?? 0
       var issues = [CaptionIssue]()
       if text.isEmpty { issues.append(.blank) }
-      if width > 20 { issues.append(.long) }
+      if tooLong { issues.append(.long) }
+      if technology && EnglishCaptionCorrection.needsReview(text) { issues.append(.terminology) }
       if cue.length * 2 < fps { issues.append(.fast) }
       if text.first.map({ "，。、！？；：）】」』”’".contains($0) }) == true
         || text.last.map({ "（【「『“‘".contains($0) }) == true
         || (text.first?.isLowercase == true && previous.map {
           cue.start >= $0.end && cue.start - $0.end <= fps / 4
-            && $0.text.last.map { !".!?。！？".contains($0) } == true
+            && $0.text.last.map { !".!?。！？,;:".contains($0) } == true
+            && ($0.length < fps || cue.length < fps ||
+              CaptionSegmentation.incompleteEnglish.contains($0.text.split(separator: " ").last?.lowercased() ?? ""))
         } == true)
       { issues.append(.breakPoint) }
       if bilingual && cue.captionTranslation.orEmpty.isEmpty { issues.append(.missingTranslation) }
@@ -144,6 +151,7 @@ struct CaptionGlossary {
     }.sorted { $0.source.count > $1.source.count }
   }
 
+  var correctionSources: [String] { entries.compactMap { $0.pronunciation ? nil : $0.source } }
   var recognitionTerms: [String] { entries.map { $0.pronunciation ? $0.source : $0.target } }
 
   func correct(_ text: String) -> String { replace(text, pronunciation: false) }

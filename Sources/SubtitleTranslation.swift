@@ -155,3 +155,20 @@ struct CaptionTranslationPassage {
       of: #"\bguidelines?\b"#, with: "guidance", options: [.regularExpression, .caseInsensitive])
   }
 }
+
+extension EnglishChineseCaptions {
+  func corrections(in clips: [Clip], traditional: Bool) -> [Int: String] {
+    var changes = [Int: String]()
+    for (i, clip) in clips.enumerated() {
+      guard let target = clip.captionTranslation,
+        clip.text.contains(where: { $0.isASCII && $0.isLetter }),
+        !clip.text.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }),
+        target.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }),
+        !target.unicodeScalars.contains(where: { (0x3040...0x30ff).contains($0.value) }) else { continue }
+      var revised = refine(Self.simplify(target), original: clip.text)
+      if traditional { revised = revised.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? revised }
+      if revised != target { changes[i] = revised }
+    }
+    return changes
+  }
+}

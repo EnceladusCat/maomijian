@@ -262,7 +262,8 @@
 "有损压缩。抽样可比较本档与其他档位的预计大小。" = "Lossy compression. Take a sample to compare the estimated size across presets.";
 "按目标码率估算。简单画面通常更小，抽样可纳入画面复杂度。" = "Estimated from target bitrate. Simple scenes often use less space. Sampling accounts for how complex the footage is.";
 "这次试编码覆盖了整段。" = "The test encode covered the entire edit.";
-"依据时间线上的三段试编码推算，实际大小随画面变化。" = "Estimated by encoding three segments from the timeline. Actual file size varies with footage.";
+"根据分段试编码估算，实际大小随画面变化。" = "Based on encoded samples. Actual size varies with the footage.";
+"按码率粗估" = "Bitrate Estimate";
 "滤镜" = "Filters";
 "在时间线上选择图片、视频或快剪图形。" = "Select an image, video, or Quick Graphic on the timeline.";
 "添加滤镜" = "Add Filter";
@@ -285,6 +286,10 @@
 "半音" = "semitones";
 "变换" = "Transform";
 "素材缩放" = "Media Scale";
+"缩小素材" = "Scale Media Down";
+"放大素材" = "Scale Media Up";
+"铺满" = "Fill";
+"在预览区按住 ⌥ 滚动可缩放选中素材" = "Hold ⌥ and scroll in the preview to resize the selected clip";
 "向左旋转 90°" = "Rotate Left 90°";
 "向右旋转 90°" = "Rotate Right 90°";
 "角度" = "Angle";
@@ -408,8 +413,10 @@
 "口播高亮颜色" = "Speech Highlight Color";
 "当前词上浮" = "Lift Current Word";
 "对齐口播高亮" = "Align Speech Highlight";
-"为所选字幕补充口播时间。未选字幕时处理全部。" = "Add speech timing to the selected captions, or all captions when none are selected.";
-"可在「生成」中使用「对齐口播高亮」。" = "Use Align Speech Highlight in the Generate tab.";
+"为音频范围内的全部字幕补充口播时间。" = "Add speech timing to all captions in the audio range.";
+"仅对齐所选字幕" = "Align Selected Captions Only";
+"对齐范围" = "Alignment Scope";
+"还有 {0} 条字幕缺少口播时间，可在「生成」中对齐。" = "{0} captions still need speech timing. Align them in the Generate tab.";
 "这段音频范围内没有可以对齐的字幕。" = "There are no captions in this audio range to align.";
 "正在对齐口播高亮" = "Aligning speech highlights";
 "音频时间线已更改，请重新对齐口播高亮。" = "The audio timeline changed. Align speech highlights again.";
@@ -917,6 +924,7 @@
 "字幕过长" = "Long caption";
 "阅读时间偏短" = "Too fast to read";
 "合并下一句" = "Merge with next caption";
+"疑似术语误识别" = "Check terminology";
 "断句可疑" = "Check the sentence break";
 "缺少译文" = "Missing translation";
 "相邻重复" = "Repeated line";
@@ -1092,3 +1100,14 @@
 "像素/秒" = "px/s";
 "速度以 1080 像素短边为基准，随画布大小缩放。" = "Speed scales with canvas size and is expressed at a 1080-pixel short edge.";
 "循环滚动" = "Loop Scroll";
+"按整句翻译" = "Translate full sentences";
+"AI 技术术语" = "AI terminology";
+"校正 AI 术语" = "Review AI terms";
+"按英文原文校正中文译文中的 AI 术语并统一简繁，应用校对前可取消。" = "Use the English text to correct AI terms and unify the Chinese script. Cancel to discard changes.";
+"长句校对" = "Review long sentences";
+"上一句" = "Previous sentence";
+"下一句" = "Next sentence";
+"专注预览" = "Focus preview";
+"恢复布局" = "Restore layout";
+"显示时间线和属性栏（⇧⌘P）" = "Show timeline and properties (⇧⌘P)";
+"隐藏时间线和属性栏（⇧⌘P）" = "Hide timeline and properties (⇧⌘P)";

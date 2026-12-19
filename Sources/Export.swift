@@ -29,7 +29,19 @@ struct ExportSettings: Equatable {
   static let audioBitrate = 256_000
   var screenCompression: Bool { quality == .screen && codec == .hevc && customMbps == nil }
   var keyframeInterval: Int { (screenCompression ? 6 : 2) * fps }
-  var fullSampleLimit: Int { screenCompression ? 3 * keyframeInterval : 8 * fps }
+  // Give rate control a second GOP to settle. Screen mode already uses long GOPs.
+  private var sampleLength: Int { keyframeInterval * (screenCompression ? 1 : 2) }
+  var fullSampleLimit: Int { 3 * sampleLength }
+
+  func sampleRanges(frames: Int) -> [Range<Int>] {
+    guard frames > 0 else { return [] }
+    if frames <= fullSampleLimit { return [0..<frames] }
+    let count = frames >= 120 * fps ? 5 : 3
+    return (0..<count).map { index in
+      let start = (frames * (2 * index + 1) / count - sampleLength) / 2
+      return start..<(start + sampleLength)
+    }
+  }
 
   func videoMbps(canvas: Canvas) -> Double {
     if let customMbps {
@@ -47,15 +59,24 @@ struct ExportSettings: Equatable {
     let target = size.width * size.height * Double(fps) * bitsPerPixel * efficiency
     return max(0.5, (target / 100_000).rounded() / 10)
   }
+  // The writer mixes overlapping sources to a single AAC track.
+  func audioBytes(for project: Project) -> Int64 {
+    let audible = Set(project.assets.filter(\.audio).map(\.id))
+    guard !audible.isEmpty else { return 0 }
+    var end = 0, frames = 0
+    for clip in project.clips.sorted(by: { $0.start < $1.start }) where clip.kind.isMedia && clip.volume > 0 {
+      guard let id = clip.asset, audible.contains(id) else { continue }
+      frames += max(0, clip.end - max(end, clip.start))
+      end = max(end, clip.end)
+    }
+    return Int64(frames) * Int64(Self.audioBitrate) / Int64(8 * fps)
+  }
+
   func estimatedBytes(for project: Project) -> Int64 {
     guard project.duration > 0 else { return 0 }
-    let audio =
-      project.clips.contains { clip in
-        clip.kind.isMedia && clip.volume > 0 && project.asset(clip.asset)?.audio == true
-      } ? Double(Self.audioBitrate) : 0
-    let bitsPerSecond = videoMbps(canvas: project.canvas) * 1_000_000 + audio
     let seconds = Double(project.duration) / Double(fps)
-    return Int64((seconds * bitsPerSecond / 8 * 1.01 + 32_768).rounded())
+    let video = seconds * videoMbps(canvas: project.canvas) * 1_000_000 / 8
+    return Int64(((video + Double(audioBytes(for: project))) * 1.01 + 32_768).rounded())
   }
 }
 
@@ -255,28 +276,86 @@ final class ExportJob {
     let frames = project.duration
     guard frames > 0 else { return 0 }
     let built = try buildComposition(project, short: settings.short, cancelled: { self.cancelled })
-    let ranges: [Range<Int>]
-    if frames <= settings.fullSampleLimit {
-      ranges = [0..<frames]
+    let ranges = settings.sampleRanges(frames: frames)
+    let staged = try MediaScratch.shared.make(.video)
+    defer { withExtendedLifetime(staged) {} }
+    if ranges.count == 1 {
+      try encode(built, to: staged.url, canvas: project.canvas, settings: settings, frames: ranges[0]) { _ in }
     } else {
-      let length = settings.keyframeInterval
-      ranges = [1, 3, 5].map { index in
-        let start = bound(frames * index / 6 - length / 2, 0, frames - length)
-        return start..<start + length
-      }
-    }
-    var bytes: Int64 = 0
-    for range in ranges {
-      let staged = try MediaScratch.shared.make(.video)
-      defer { withExtendedLifetime(staged) {} }
-      try encode(built, to: staged.url, canvas: project.canvas, settings: settings, frames: range) { _ in }
-      let info = try staged.url.resourceValues(forKeys: [.fileSizeKey])
-      guard let size = info.fileSize else { throw EditError.message(L("无法读取抽样文件大小。")) }
-      bytes += Int64(size)
+      try sampleVideo(built, to: staged.url, canvas: project.canvas, settings: settings, ranges: ranges)
     }
     try check()
-    let sampled = ranges.reduce(0) { $0 + $1.count }
-    return (bytes * Int64(frames) + Int64(sampled) / 2) / Int64(sampled)
+    let info = try staged.url.resourceValues(forKeys: [.fileSizeKey])
+    guard let size = info.fileSize else { throw EditError.message(L("无法读取抽样文件大小。")) }
+    if ranges.count == 1 { return Int64(size) }
+    // Count fixed container overhead only once, while scaling per-frame tables.
+    let payload = AVURLAsset(url: staged.url).tracks(withMediaType: .video).first?.totalSampleDataLength ?? 0
+    let header = payload > 0 ? min(max(0, Int64(size) - payload), 1280) : 0
+    let sampled = Int64(ranges.reduce(0) { $0 + $1.count })
+    let video = header + ((Int64(size) - header) * Int64(frames) + sampled / 2) / sampled
+    return video + settings.audioBytes(for: project)
+  }
+
+  // A single encoder carries rate-control history between quiet and busy
+  // windows. Read at project time, then feed the frames with consecutive PTS.
+  private func sampleVideo(
+    _ built: Composition, to url: URL, canvas: Canvas, settings: ExportSettings, ranges: [Range<Int>]
+  ) throws {
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let input = try videoInput(writer, settings: settings, canvas: canvas)
+    writer.add(input)
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+    let failure = EditError.message(L("无法读取抽样文件大小。"))
+    guard writer.startWriting() else { throw writer.error ?? failure }
+    defer { if writer.status == .writing { writer.cancelWriting() } }
+    writer.startSession(atSourceTime: .zero)
+    var cursor = 0
+    for frames in ranges {
+      try check()
+      let reader = try AVAssetReader(asset: built.asset)
+      let output = try videoOutput(built, reader: reader)
+      reader.timeRange = CMTimeRange(start: time(frames.lowerBound), duration: time(frames.count))
+      let cancel = { if reader.status == .reading { reader.cancelReading() } }
+      lock.withLock { stopReading = cancel }
+      defer {
+        lock.withLock { stopReading = nil }
+        cancel()
+      }
+      guard reader.startReading() else { throw reader.error ?? failure }
+      for _ in frames {
+        try check()
+        try autoreleasepool {
+          guard let frame = output.copyNextSampleBuffer(), let buffer = frame.imageBuffer else {
+            throw reader.error ?? failure
+          }
+          let deadline = DispatchTime.now() + 10
+          while !input.isReadyForMoreMediaData {
+            try check()
+            guard writer.status == .writing, DispatchTime.now() < deadline else { throw writer.error ?? failure }
+            Thread.sleep(forTimeInterval: 0.004)
+          }
+          guard adaptor.append(buffer, withPresentationTime: time(cursor)) else { throw writer.error ?? failure }
+          cursor += 1
+        }
+      }
+    }
+    input.markAsFinished()
+    writer.endSession(atSourceTime: time(cursor))
+    let gate = DispatchSemaphore(value: 0)
+    writer.finishWriting { gate.signal() }
+    while gate.wait(timeout: .now() + 0.15) == .timedOut { try check() }
+    guard writer.status == .completed else { throw writer.error ?? failure }
+  }
+
+  private func videoOutput(_ built: Composition, reader: AVAssetReader) throws -> AVAssetReaderVideoCompositionOutput {
+    let videoOut = AVAssetReaderVideoCompositionOutput(
+      videoTracks: built.asset.tracks(withMediaType: .video),
+      videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+    videoOut.videoComposition = built.video
+    videoOut.alwaysCopiesSampleData = false
+    guard reader.canAdd(videoOut) else { throw EditError.message(L("无法读取合成后的画面。")) }
+    reader.add(videoOut)
+    return videoOut
   }
 
   private func encode(
@@ -289,14 +368,8 @@ final class ExportJob {
     built.graph.retainAudio(on: reader)
     writer.shouldOptimizeForNetworkUse = true
     let range = CMTimeRange(start: time(frames.lowerBound), duration: time(frames.count))
-    let videoOut = AVAssetReaderVideoCompositionOutput(
-      videoTracks: built.asset.tracks(withMediaType: .video),
-      videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
-    videoOut.videoComposition = built.video
-    videoOut.alwaysCopiesSampleData = false
+    let videoOut = try videoOutput(built, reader: reader)
     let videoIn = try videoInput(writer, settings: settings, canvas: canvas)
-    guard reader.canAdd(videoOut) else { throw EditError.message(L("无法读取合成后的画面。")) }
-    reader.add(videoOut)
     writer.add(videoIn)
     let audio = try audioStream(built.graph, reader: reader, writer: writer)
     try write(reader, writer, range: range, video: ExportStream(input: videoIn, output: videoOut),

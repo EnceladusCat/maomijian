@@ -181,13 +181,13 @@ struct CaptionCanvasFrame: View, Equatable {
 }
 
 private struct PreviewScrollSurface: NSViewRepresentable {
-  let zoom: (Double) -> Void
+  let zoom: (Double, Bool) -> Void
 
   func makeNSView(context: Context) -> Surface { Surface() }
   func updateNSView(_ view: Surface, context: Context) { view.zoom = zoom }
 
   final class Surface: NSView {
-    var zoom: ((Double) -> Void)?
+    var zoom: ((Double, Bool) -> Void)?
     private var monitor: Any?
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -204,7 +204,7 @@ private struct PreviewScrollSurface: NSViewRepresentable {
           event.momentumPhase.isEmpty, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX)
         else { return event }
         let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.004 : event.deltaY * 0.12
-        self.zoom?(exp(bound(delta, -0.4, 0.4)))
+        self.zoom?(exp(bound(delta, -0.4, 0.4)), event.modifierFlags.contains(.option))
         return nil
       }
     }
@@ -215,12 +215,37 @@ private struct PreviewScrollSurface: NSViewRepresentable {
 
 struct Preview: View {
   @ObservedObject var e: Editor
+  @Binding var focusedPreview: Bool
   private let zoomRange = 0.25...4.0
   @State private var zoom = 1.0
   @GestureState private var pinch = 1.0
   @State private var pan = CGSize.zero
   @GestureState private var panGesture = CGSize.zero
   @State private var hand = false
+
+  private var focusButton: some View {
+    let title = focusedPreview ? L("恢复布局") : L("专注预览")
+    let hint = focusedPreview ? L("显示时间线和属性栏（⇧⌘P）") : L("隐藏时间线和属性栏（⇧⌘P）")
+    return Button {
+      finishWorkspaceTextEditing()
+      focusedPreview.toggle()
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: focusedPreview ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+          .frame(width: 13)
+        ViewThatFits(in: .horizontal) {
+          Text(title).fixedSize()
+          Color.clear.frame(width: 0, height: 0)
+        }
+      }
+      .foregroundStyle(focusedPreview ? UI.mint : UI.muted)
+    }
+    .buttonStyle(QuietButton())
+    .background(focusedPreview ? UI.mint.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 6))
+    .keyboardShortcut("p", modifiers: [.command, .shift])
+    .help(hint).accessibilityLabel(title).accessibilityHint(hint)
+    .accessibilityIdentifier("preview.focus")
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -229,7 +254,8 @@ struct Preview: View {
         ProjectColorPicker(title: L("画布背景"), hex: e.p.background) { color in
           e.change { $0.backgroundColor = color }
         }.labelsHidden().fixedSize().help(L("画布背景颜色")).accessibilityLabel(L("画布背景颜色"))
-        Spacer()
+        focusButton
+        Spacer(minLength: 0)
         Picker(
           L("比例"), selection: Binding(get: { e.p.canvas }, set: { v in e.change { $0.canvas = v } })
         ) { ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) } }.labelsHidden()
@@ -312,7 +338,14 @@ struct Preview: View {
         }.frame(width: geo.size.width, height: geo.size.height)
           .clipped()
           .background {
-            PreviewScrollSurface { factor in adjustZoom(by: factor) }
+            PreviewScrollSurface { factor, resize in
+              guard resize else { adjustZoom(by: factor); return }
+              guard !hand, drawing == nil, colorPick == nil, regionTool == nil,
+                e.selectedIDs.count == 1, let clip = e.clip, clip.kind == .video, e.cropID != clip.id,
+                (clip.start..<clip.end).contains(e.transport.frame) else { return }
+              let base = e.mediaScaling.draft.flatMap { $0.id == clip.id ? $0 : nil } ?? clip
+              e.mediaScaling.update(clip, scale: base.displayScale * factor, editor: e, wheel: true)
+            }
               .accessibilityHidden(true)
           }
           .contentShape(.interaction, Rectangle())
@@ -403,7 +436,7 @@ private struct CanvasControls: View {
       c.start <= t.frame, t.frame < c.end
     {
       MediaHandles(
-        editor: e, clip: c, canvas: CGSize(width: w, height: h),
+        editor: e, scaling: e.mediaScaling, clip: c, canvas: CGSize(width: w, height: h),
         aspect: source.width / source.height, frame: t.frame, cropping: cropID == c.id
       )
       .id(c.id)
@@ -601,6 +634,10 @@ struct Workspace: View {
   let recordScreen: () -> Void
   let fileDrop: ExternalFileDrop
   @State private var showsExportFormats = false
+  @State private var focusedPreview = false
+  // Keep the time scale and horizontal position when the timeline is unmounted.
+  @State private var timelineZoom = 1.0
+  @State private var timelineFirst = 0.0
   var body: some View {
     GeometryReader { geo in
       VStack(spacing: 1) {
@@ -652,10 +689,15 @@ struct Workspace: View {
         HStack(spacing: 1) {
           ToolShelf(e: e).frame(width: (geo.size.width < 1080 ? 236 : 274)
             + (AppLanguage.current == .english ? 24 : 0))
-          Preview(e: e).frame(maxWidth: .infinity)
-          InspectorHost(editor: e).frame(width: geo.size.width < 1080 ? 206 : 235)
+          Preview(e: e, focusedPreview: $focusedPreview).frame(maxWidth: .infinity)
+          if !focusedPreview {
+            InspectorHost(editor: e).frame(width: geo.size.width < 1080 ? 206 : 235)
+          }
         }.frame(maxHeight: .infinity)
-        Timeline(e: e, waveforms: e.waveforms).frame(height: bound(geo.size.height * 0.35, 215, 360))
+        if !focusedPreview {
+          Timeline(e: e, waveforms: e.waveforms, zoom: $timelineZoom, first: $timelineFirst)
+            .frame(height: bound(geo.size.height * 0.35, 215, 360))
+        }
         EditorStatus(state: e.previewStatus)
       }.background(UI.deep).foregroundStyle(Color.white).preferredColorScheme(.dark)
         .coordinateSpace(name: DropBandKey.coordinateSpace)

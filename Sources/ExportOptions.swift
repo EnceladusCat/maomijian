@@ -7,19 +7,31 @@ final class ExportOptions: ObservableObject {
         cancelSample()
         sampledBytes = nil
         sampleError = false
+        scheduleSample()
       }
     }
   }
   @Published private(set) var sampledBytes: Int64?
   @Published private(set) var sampling = false
   @Published private(set) var sampleError = false
+  private static let queue = DispatchQueue(label: "export.size", qos: .utility)
+  private var pending: DispatchWorkItem?
   private var job: ExportJob?
   let project: Project
   init(settings: ExportSettings, project: Project) {
     self.settings = settings
     self.project = project
+    scheduleSample()
+  }
+
+  private func scheduleSample() {
+    let work = DispatchWorkItem { [weak self] in self?.sample() }
+    pending = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
   }
   func cancelSample() {
+    pending?.cancel()
+    pending = nil
     job?.cancel()
     job = nil
     if sampling { sampling = false }
@@ -30,13 +42,15 @@ final class ExportOptions: ObservableObject {
       cancelSample()
       return
     }
+    pending?.cancel()
+    pending = nil
     let task = ExportJob()
     job = task
     sampling = true
     sampleError = false
     let project = project
     let settings = settings
-    DispatchQueue.global(qos: .utility).async { [weak self] in
+    Self.queue.async { [weak self] in
       let result = Result { try task.sampleSize(project, settings: settings) }
       DispatchQueue.main.async {
         guard let self, self.job === task else { return }
@@ -118,7 +132,7 @@ struct ExportSettingsView: View {
       }
       Divider()
       HStack {
-        Text(options.sampledBytes == nil ? L("预计文件大小") : L("抽样预计大小"))
+        Text(options.sampledBytes != nil ? L("抽样预计大小") : (settings.screenCompression ? L("预计文件大小") : L("按码率粗估")))
         Spacer()
         if options.sampling { ProgressView().controlSize(.small) }
         if options.sampledBytes == nil {
@@ -154,6 +168,6 @@ struct ExportSettingsView: View {
     }
     return options.project.duration <= settings.fullSampleLimit
       ? L("这次试编码覆盖了整段。")
-      : L("依据时间线上的三段试编码推算，实际大小随画面变化。")
+      : L("根据分段试编码估算，实际大小随画面变化。")
   }
 }

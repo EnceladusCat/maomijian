@@ -12,17 +12,28 @@ enum FootageLook {
   private static let defocusContext = CIContext(options: [
     .cacheIntermediates: false, .workingColorSpace: rgb,
   ])
-  private static let defocusBlend = CIColorKernel(source: """
-    kernel vec4 blendDefocus(__sample sharp, __sample soft, vec2 inverseSize, vec2 radii, float strength) {
-      float radius = length(destCoord() * inverseSize - vec2(0.5));
-      float weight = strength * smoothstep(radii.x, radii.y, radius) * step(0.00001, soft.a);
-      vec3 color = soft.rgb * sharp.a / max(soft.a, 0.00001);
-      return vec4(mix(sharp.rgb, color, weight), sharp.a);
+  // Sample all focus levels at the same lens coordinate. Crossfading
+  // differently scaled copies leaves a second, sharp outline around text.
+  private static let defocusBlend = CIKernel(source: """
+    kernel vec4 blendDefocus(sampler original, sampler nearBlur, sampler farBlur,
+                            vec2 size, vec2 radii, float stretch) {
+      vec2 p = destCoord();
+      vec4 sharp = sample(original, samplerTransform(original, p));
+      vec2 delta = p - 0.5 * size;
+      float t = smoothstep(radii.x, radii.y, length(delta / size));
+      vec2 q = p - delta * (stretch * t * t);
+      vec4 base = sample(original, samplerTransform(original, q));
+      vec4 nearColor = sample(nearBlur, samplerTransform(nearBlur, q));
+      vec4 farColor = sample(farBlur, samplerTransform(farBlur, q));
+      vec4 color = mix(mix(base, nearColor, smoothstep(0.0, 0.55, t)),
+                       farColor, smoothstep(0.26, 1.0, t));
+      return color.a > 0.00001 ? vec4(color.rgb * (sharp.a / color.a), sharp.a) : sharp;
     }
     """)
-  private static let clearRadius = 0.28
-  private static let edgeRadius = 0.59
-  private static let blurRadius = 0.019
+  private static let clearRadius = 0.26
+  private static let edgeRadius = 0.55
+  private static let blurRadius = 0.016
+  private static let stretch = 0.025
 
   static func image(_ image: CGImage, look: FootageFilter, amount: Double) -> CGImage {
     guard amount > 0, look == .neon || look == .vhs || look == .edgeBlur else { return image }
@@ -83,27 +94,21 @@ enum FootageLook {
       ?? softwareColor(image, look: look, amount: amount)
   }
 
-  private static func stretchedBounds(_ bounds: CGRect, amount: Double) -> CGRect {
-    let inset = -amount * 0.045 / 2
-    return bounds.insetBy(dx: bounds.width * inset, dy: bounds.height * inset)
-  }
-
   private static func edgeBlur(_ image: CGImage, amount: Double) -> CGImage {
     let source = CIImage(cgImage: image)
     let rect = source.extent
-    let short = min(rect.width, rect.height)
-    let scale = min(1, 720 / short)
-    let stretched = stretchedBounds(rect, amount: amount)
-    let restore = stretched.width / (rect.width * scale)
-    let softened = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-      .clampedToExtent().applyingFilter(
-        "CIGaussianBlur", parameters: [kCIInputRadiusKey: max(0.5, short * scale * blurRadius)])
-      .transformed(by: CGAffineTransform(
-        a: restore, b: 0, c: 0, d: restore, tx: stretched.minX, ty: stretched.minY))
-      .cropped(to: rect)
-    if let blended = defocusBlend?.apply(extent: rect, arguments: [
-      source, softened, CIVector(x: 1 / rect.width, y: 1 / rect.height),
-      CIVector(x: clearRadius, y: edgeRadius), amount,
+    let radius = min(rect.width, rect.height) * blurRadius * amount
+    // Filter before subsampling so fine strokes don't turn into speckles.
+    let clamped = source.clampedToExtent()
+    func blurred(_ spread: CGFloat) -> CIImage {
+      clamped.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: spread]).cropped(to: rect)
+    }
+    let displacement = stretch * amount
+    if let blended = defocusBlend?.apply(extent: rect, roiCallback: { _, area in
+      area.insetBy(dx: -ceil(rect.width * displacement / 2) - 1, dy: -ceil(rect.height * displacement / 2) - 1)
+    }, arguments: [
+      source, blurred(radius * 0.34), blurred(radius), CIVector(x: rect.width, y: rect.height),
+      CIVector(x: clearRadius, y: edgeRadius), displacement,
     ]), let output = defocusContext.createCGImage(blended, from: rect, format: .RGBA8, colorSpace: rgb) {
       return output
     }
@@ -119,20 +124,26 @@ enum FootageLook {
       let original = front.data?.assumingMemoryBound(to: UInt8.self),
       let blurred = back.data?.assumingMemoryBound(to: UInt8.self)
     else { return image }
+    small.interpolationQuality = .high
     small.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
     var input = vImage_Buffer(
       data: small.data, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: small.bytesPerRow)
     var output = vImage_Buffer(
       data: soft.data, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: soft.bytesPerRow)
-    // Match the approximate spread of the Gaussian with a single box convolution.
-    let width = UInt32(max(3, Int(Double(min(w, h)) * blurRadius * sqrt(12)))) | 1
-    guard vImageBoxConvolve_ARGB8888(
-      &input, &output, nil, 0, 0, width, width, nil, vImage_Flags(kvImageEdgeExtend)) == kvImageNoError,
-      let softened = soft.makeImage()
-    else { return image }
+    // Three passes approximate a Gaussian without the hard shoulders of a box blur.
+    let width = UInt32(max(3, Int(Double(min(w, h)) * blurRadius * amount * 2))) | 1
+    for _ in 0..<3 {
+      guard vImageBoxConvolve_ARGB8888(
+        &input, &output, nil, 0, 0, width, width, nil, vImage_Flags(kvImageEdgeExtend)) == kvImageNoError
+      else { return image }
+      swap(&input, &output)
+    }
+    guard let softened = soft.makeImage() else { return image }
     let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
     front.draw(image, in: bounds)
-    back.draw(softened, in: stretchedBounds(bounds, amount: amount))
+    let inset = -stretch * amount / 2
+    back.interpolationQuality = .high
+    back.draw(softened, in: bounds.insetBy(dx: bounds.width * inset, dy: bounds.height * inset))
     let xSquared = (0..<image.width).map { pow((Double($0) + 0.5) / Double(image.width) - 0.5, 2) }
     let clearSquared = clearRadius * clearRadius
     for y in 0..<image.height {

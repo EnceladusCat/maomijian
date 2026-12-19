@@ -84,7 +84,7 @@ final class AutomaticCaptions: ObservableObject {
 
   func start(
     project: Project, offset: Int, language: CaptionLanguage, terms: [String],
-    aligning captions: [Clip]? = nil, audioWindow: Range<Int>? = nil,
+    overrides: [String] = [], aligning captions: [Clip]? = nil, audioWindow: Range<Int>? = nil,
     completion: @escaping (Result<[Clip], Error>) -> Void
   ) {
     guard stage == nil else { return }
@@ -113,7 +113,8 @@ final class AutomaticCaptions: ObservableObject {
           }
           await MainActor.run { [weak self] in self?.report(.arranging, id: id) }
           return CaptionSegmentation.captions(
-            speech, offset: offset, duration: project.duration, language: language.rawValue, terms: terms)
+            speech, offset: offset, duration: project.duration, language: language.rawValue, terms: terms,
+            titles: project.assets.map(\.name), overrides: overrides)
         }
         task = work
         Task { @MainActor [weak self] in

@@ -321,6 +321,137 @@ precondition(CaptionTranslationPassage.refineEnglish("Quarterly guidelines", ori
   context: translationFixture[0].text) == "Quarterly guidance")
 precondition(CaptionTranslationPassage.refineEnglish("Installation guidelines", original: translationFixture[3].text,
   context: translationFixture.map(\.text).joined()) == "Installation guidelines")
+
+do {
+  let sample = ["When we started testing", "the newer models,", "we discovered that", "the new system could",
+                "complete all the tasks", "in just 12 seconds.", "Next up.", "A different speaker."]
+  let lines = sample.enumerated().map { i, text -> SubtitleTranslationLine in
+    var c = Clip.annotation(.caption, at: i * 30)
+    c.length = 27
+    c.text = text
+    return .init(c)
+  }
+  let groups = CaptionSentence.group(lines)
+  precondition(groups.map(\.range) == [0..<6, 6..<7, 7..<8])
+  let complete = "当我们开始测试新模型时，我们发现新系统只需要12秒就能完成全部任务。"
+  let parts = groups[0].distribute(complete)!
+  precondition(parts.count == 6 && parts.joined() == complete && parts.contains { $0.contains("12秒") })
+  precondition(groups[0].distribute("新系统只要几秒就能完成全部任务。") == nil)
+  let two = CaptionSentence(range: 0..<2, source: ["If you're not letting", "your agents merge."], durations: [20, 26])
+  let translated = two.distribute("如果您不让您的智能体合并。")!
+  precondition(translated[1].contains("智能体"))
+  let compute = CaptionSentence(range: 0..<2, source: ["you quickly realize just how big", "of a bottleneck compute really is."],
+                                durations: [42, 45])
+  let computeParts = compute.distribute("你会很快意识到算力的瓶颈到底有多大。")!
+  precondition(computeParts.contains { $0.contains("算力") } && computeParts.contains { $0.contains("意识到") })
+  let tech = EnglishChineseCaptions(technology: true)
+  precondition(EnglishChineseCaptions.detectsTechnology(["Gemini", "AI agents."]))
+  precondition(!EnglishChineseCaptions.detectsTechnology(["Gemini is a constellation.", "Fashion models."]))
+  precondition(tech.prepare("I fired off, I told it to try again.").contains("sent a request"))
+  precondition(tech.prepare("I fired off a shot.") == "I fired off a shot.")
+  precondition(tech.prepare("She said \"quote unquote\".") == "She said \"quote unquote\".")
+  precondition(tech.prepare("The Open AI model") == "The OpenAI model")
+  precondition(tech.refine("双子座4霓虹灯。", original: "Gemini 4 neon.") == "Gemini 4 Neon。")
+  precondition(tech.refine("很多模特。", original: "Many fashion models.") == "很多模特。")
+  precondition(tech.refine("模特和经纪人。", original: "Models and agents.") == "模型和智能体。")
+  precondition(tech.refine("这些代币", original: "crypto tokens") == "这些代币")
+  let bilingual = """
+  1
+  00:00:00,000 --> 00:00:01,000
+  A lot of models.
+  很多模特。
+
+  2
+  00:00:01,000 --> 00:00:02,000
+  The agents.
+  经纪人。
+  """
+  let cues = try SRT.parse(bilingual)
+  precondition(cues[0].text == "A lot of models." && cues[0].captionTranslation == "很多模特。")
+  precondition(SRT.write(cues).trimmingCharacters(in: .newlines) == bilingual)
+  precondition(tech.corrections(in: cues, traditional: false) == [0: "很多模型。", 1: "智能体。"])
+  let body = "We got early access to a new Open AI model and we tested it for 3 weeks."
+  let segmented = CaptionSegmentation.captions([.init(start: 0, end: 7, text: body)],
+    offset: 0, duration: 240, language: "en-US")
+  precondition(segmented.map(\.text).joined(separator: " ") == body)
+  precondition(segmented.contains { $0.text.contains("Open AI") } && segmented.contains { $0.text.contains("3 weeks") })
+  let brief = CaptionSegmentation.captions([.init(start: 0, end: 0.23, text: "Yes."),
+    .init(start: 0.8, end: 1.3, text: "No.")], offset: 15, duration: 45, language: "en-US")
+  precondition(brief[0].length == fps / 2 && brief[1].start == 39 && brief[0].end <= brief[1].start)
+}
+print("Passed full sentence translation, numeric and terminology anchors, bilingual SRT round-trip and English segmentation.")
+
+do {
+  func generate(_ input: [RecognizedSpeech], terms: [String] = [], overrides: [String] = []) -> [Clip] {
+    CaptionSegmentation.captions(input, offset: 75, duration: 600, language: "en-US",
+                                 terms: terms, overrides: overrides)
+  }
+  let phrase = "This is running at a locked 60 FPS on my MacBook."
+  let display = generate([.init(start: 0, end: 2.88, text: "This"),
+                          .init(start: 2.88, end: 5.82, text: " is running at a locked 60 FPS on my MacBook.")])
+  precondition(display.count == 1 && display[0].text == phrase)
+  var card = display[0]
+  precondition(card.captionText == phrase)
+  // 0.16.66 saved a suggested wrap separately from the original text.
+  var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(card)) as! [String: Any]
+  legacy["captionLineBreak"] = 27
+  let reopened = try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(withJSONObject: legacy))
+  precondition(reopened == card)
+  precondition(card.alignedCaptionSpeech?.valid == true && card.spokenPrefix(at: 86) == phrase.utf16.count)
+  precondition(!TranscriptRow.rows([card])[0].issues.contains(.long))
+  let size = CGSize(width: 1920, height: 1080)
+  let original = artworkBounds(card, size: size, style: CaptionStyle())
+  let wide = WrappedText(reopened, in: original, unit: 1, style: CaptionStyle())
+  precondition(wide.lines.count == 1)
+  let narrow = WrappedText(reopened, in: CGRect(x: 0, y: 0, width: 540, height: 240), unit: 1, style: CaptionStyle())
+  precondition(narrow.lines.count > 1)
+  precondition(CTFrameGetVisibleStringRange(narrow.frame).length == phrase.utf16.count)
+  card.captionTranslation = "这台电脑能稳定跑到每秒 60 帧。"
+  let translated = artworkBounds(card, size: size, style: CaptionStyle())
+  precondition(original.minY == translated.minY && original.height < translated.height)
+  precondition(card.captionText == phrase + "\n" + card.captionTranslation!)
+  precondition(artwork(card, size: size, style: CaptionStyle()) != nil)
+  let restored = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(card))
+  precondition(restored.captionText == card.captionText)
+  let written = SRT.write([card])
+  precondition(written.contains(phrase + "\n" + card.captionTranslation!))
+  card.text = "First line.\nSecond line."
+  precondition(card.captionText.hasPrefix("First line.\nSecond line.\n"))
+
+  let input: [RecognizedSpeech] = [
+    .init(start: 0, end: 0.54, text: "Opening"), .init(start: 0.54, end: 0.72, text: " I"),
+    .init(start: 0.72, end: 2.34, text: " is back for real this time."),
+    .init(start: 2.4, end: 4.7, text: " GPT models from open AI and Anthropic."),
+    .init(start: 4.8, end: 6.7, text: " Why is opening eye still so bad at UI?"),
+    .init(start: 6.8, end: 9, text: " The cat clawed at a box."),
+    .init(start: 9.1, end: 10, text: " Clawed Code is 3 X faster."),
+    .init(start: 11.5, end: 12, text: " Sure."),
+  ]
+  let cues = generate(input)
+  precondition(cues.map(\.text) == ["OpenAI is back for real this time.", "GPT models from OpenAI and Anthropic.",
+    "Why is OpenAI still so bad at UI?", "The cat clawed at a box.", "Claude Code is 3x faster.", "Sure."])
+  precondition(cues.allSatisfy { $0.alignedCaptionSpeech?.valid == true })
+  precondition(cues[0].spokenPrefix(at: 15) == 4 && cues[0].spokenPrefix(at: 16) == 6)
+  precondition(cues[1].start == 75 + 72 && cues.last!.start == 75 + 345)
+  precondition(zip(cues, cues.dropFirst()).allSatisfy { $0.end <= $1.start })
+  precondition(generate(input, overrides: ["opening I"])[0].text.hasPrefix("Opening I"))
+  let plain = "Astro said the kitten clawed the door. Opening eye drops is easy."
+  let unrelated = generate([.init(start: 0, end: 5, text: plain)])
+  precondition(unrelated.map(\.text).joined(separator: " ") == plain)
+  let contextual = generate([.init(start: 0, end: 3, text: "OpenAI tested Astra against Astra."),
+                             .init(start: 3, end: 6, text: "63 Astro scored higher than Astro Boy.")])
+  precondition(contextual.last?.text == "63 Astra scored higher than Astro Boy.")
+  precondition(EnglishCaptionCorrection.needsReview("63 Astra scored higher."))
+  let consecutive = generate([.init(start: 0, end: 1, text: "Sorry, OpenAI."),
+    .init(start: 1, end: 2, text: "You said 9."), .init(start: 2, end: 2.5, text: "5%"),
+    .init(start: 2.5, end: 3.5, text: "and counting.")])
+  precondition(consecutive.map(\.text) == ["Sorry, OpenAI.", "You said 9.5% and counting."])
+  let separate = generate([.init(start: 0, end: 0.4, text: "Open"),
+                           .init(start: 2, end: 3, text: " AI models.")], terms: ["OpenAI"])
+  precondition(separate.map(\.text) == ["Open", "AI models."])
+}
+print("Passed adaptive English caption layout, full-transcript terminology, pause boundaries and spoken-word timing.")
+
 let scrubVideo = AVMutableVideoComposition()
 let beforeScrubBoundary = AVMutableVideoCompositionInstruction()
 beforeScrubBoundary.timeRange = CMTimeRange(start: .zero, duration: time(100))
@@ -501,6 +632,51 @@ do {
 }
 print("Passed proofread caption alignment, corrected words, low-confidence skips and preservation of authored fields.")
 
+do {
+  // Some macOS tokenizers emit the final digits twice, once within the
+  // complete number and once again as a nested token.
+  var project = Project()
+  var speech = [RecognizedSpeech]()
+  for (i, number) in ["15.3", "32.3", "999,900", "6.2"].enumerated() {
+    var caption = Clip.annotation(.caption, at: i * 90)
+    caption.text = number + " 分，测试结束。"
+    caption.captionTranslation = "Score"
+    caption.length = 70
+    project.clips.append(caption)
+    let t = Double(i * 3)
+    speech += [
+      RecognizedSpeech(start: t, end: t + 0.6, text: number.replacingOccurrences(of: ",", with: "")),
+      RecognizedSpeech(start: t + 0.7, end: t + 0.9, text: "分"),
+      RecognizedSpeech(start: t + 1, end: t + 1.8, text: "测试结束"),
+    ]
+  }
+  let aligned = CaptionSpeechAlignment.align(project.clips, speech: speech, offset: 0)
+  precondition(aligned.count == project.clips.count)
+  for clip in aligned {
+    let timing = clip.captionSpeech!
+    precondition(timing.valid && timing.steps.last?.prefix == clip.text.utf16.count)
+    precondition(clip.spokenPrefix(at: 20) == clip.text.prefix(while: { $0 != " " }).utf16.count)
+    precondition(clip.spokenPrefix(at: 21) > clip.spokenPrefix(at: 20))
+  }
+  let updates = CaptionSpeechAlignment.updates(for: project.clips, from: aligned)
+  precondition(updates.count == aligned.count)
+  for i in project.clips.indices { project.clips[i].captionSpeech = updates[project.clips[i].id] }
+  _ = try project.checked()
+  var damaged = aligned
+  damaged[0].captionSpeech = .init(text: damaged[0].text, steps: [
+    .init(frame: 0, prefix: 4), .init(frame: 9, prefix: 4)])
+  damaged[1].start += 1
+  damaged[2].text += "!"
+  let accepted = CaptionSpeechAlignment.updates(for: project.clips, from: damaged)
+  precondition(accepted.count == 1 && accepted[aligned[3].id] == aligned[3].captionSpeech)
+  let original = project
+  for i in project.clips.indices {
+    if let timing = accepted[project.clips[i].id] { project.clips[i].captionSpeech = timing }
+  }
+  precondition(project == original)
+}
+print("Passed decimal and thousands alignment, duplicate prefix isolation, and stale cue preservation.")
+
 // Pixel comparisons are exact before video compression.
 let size = CGSize(width: 240, height: 160)
 let base = bitmap(240, 160)!
@@ -596,6 +772,8 @@ do {
   var oldCaption = Clip.annotation(.caption, at: 0)
   oldCaption.text = "原字幕"
   oldCaption.captionTranslation = "Original caption"
+  oldCaption.captionSpeech = CaptionSpeechTiming(
+    text: oldCaption.text, steps: [.init(frame: 0, prefix: 1), .init(frame: 5, prefix: 3)])
   let artwork = Clip.annotation(.rectangle, at: 12)
   var style = CaptionStyle()
   style.fontSize = 64
@@ -617,6 +795,9 @@ do {
   editor.replaceSubtitles(with: replacement)
   precondition(editor.p.clips == [artwork] + replacement && editor.p.captionStyle == style)
   precondition(editor.selected == replacement[1].id && editor.transport.frame == 30)
+  precondition(editor.captionsForSpeechAlignment(in: 0..<200) == replacement)
+  precondition(editor.captionsForSpeechAlignment(in: 0..<200, selectedOnly: true) == [replacement[1]])
+  precondition(editor.captionsForSpeechAlignment(in: 120..<200) == [replacement[0]])
   precondition(editor.p.clips.last?.length == 33 && editor.p.clips.last?.text == "第一行\n第二行")
   let applied = editor.p
   editor.replaceSubtitles(with: [])
@@ -625,8 +806,14 @@ do {
   precondition(editor.p == original)
   editor.redo()
   precondition(editor.p == applied)
+  editor.undo()
+  var sameCue = oldCaption
+  sameCue.captionTranslation = nil
+  let unchanged = try SRT.parse(SRT.write([sameCue]))
+  editor.replaceSubtitles(with: unchanged)
+  precondition(editor.p.clips.last?.alignedCaptionSpeech == oldCaption.captionSpeech)
 }
-print("Passed SRT replacement, cue timing, project style, selection, and single-step undo and redo.")
+print("Passed SRT replacement, explicit alignment scope, retained speech timing, and single-step undo and redo.")
 
 do {
   let source = Media(path: "/tmp/comparison-source.mp4", frames: 180, video: true, audio: false)
@@ -716,8 +903,9 @@ let middle = slide(56, [out, inc, note])
 let final = slide(69, [out, inc, note])
 precondition(first == original)
 precondition(
-  early != original && rgbAt(early, 48, 50) != rgbAt(original, 48, 50),
-  "The outline must blur before travel")
+  rgbAt(early, 48, 80) != rgbAt(original, 48, 80),
+  "The footage must blur before travel")
+precondition(final == slide(69, [inc, note]), "The independent outline must stay above the slide")
 precondition(rgbAt(middle, 226, 75)[0] > 210 && rgbAt(middle, 16, 75) != rgbAt(middle, 226, 75))
 let seamColors = [85, 100, 115, 130, 145, 160].map { rgbAt(middle, $0, 120)[0] }
 precondition(Set(seamColors).count >= 5, "Moving shots should feather over a broad band")
@@ -2200,7 +2388,9 @@ precondition(animatedPixels(animatedTitle, at: animatedTitle.end - 1 - 6)
   == animatedPixels(animatedTitle, at: 6))
 let animatedCopy = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(animatedTitle))
 precondition(animatedCopy == animatedTitle)
-precondition(BuiltInSound.woosh.frames == 12 && BuiltInSound.legacyWoosh.frames == 24)
+precondition(BuiltInSound.woosh.frames == 9 && BuiltInSound.woosh.rawValue == "WOOSH_300MS")
+precondition(BuiltInSound(rawValue: "WOOSH_SHORT")?.frames == 12 && BuiltInSound(rawValue: "WOOSH")?.frames == 24)
+precondition(BuiltInSound.legacyShortWoosh.name == "WOOSH")
 precondition(BuiltInSound.library.filter { $0.name == "WOOSH" } == [.woosh])
 print("Passed grapheme-by-grapheme animation, stable text layout, animated underlines and WOOSH compatibility.")
 
@@ -3657,3 +3847,133 @@ do {
   precondition(decoded == project)
 }
 print("Passed vocal stem insertion, edited source safety, alignment, original mute and project persistence.")
+do {
+  var clip = Clip(kind: .video, start: 0, length: 60)
+  clip.sourceCrop = SourceCrop(left: 0.22, top: 0.1, right: 0.05, bottom: 0.02)
+  clip.angle = 29
+  clip.x = 0.34
+  clip.y = 0.72
+  func center(_ c: Clip) -> CGPoint {
+    let box = VisualGeometry(clip: c, canvas: size, aspect: 1.8).visible
+    let v = CGPoint(x: box.midX, y: box.midY).applying(CGAffineTransform(rotationAngle: c.angle * .pi / 180))
+    return CGPoint(x: c.x * size.width + v.x, y: c.y * size.height + v.y)
+  }
+  let scaled = clip.scaledMedia(to: 2, canvas: size, aspect: 1.8)
+  precondition(abs(center(scaled).x - center(clip).x) < 0.001 && abs(center(scaled).y - center(clip).y) < 0.001)
+  for fill in [false, true] {
+    let adjusted = clip.fittedMedia(canvas: size, aspect: 1.8, fill: fill)
+    precondition(adjusted.sourceCrop == clip.sourceCrop && adjusted.angle == clip.angle)
+    precondition(abs(center(adjusted).x - 120) < 0.001 && abs(center(adjusted).y - 80) < 0.001)
+    let box = VisualGeometry(clip: adjusted, canvas: size, aspect: 1.8).visible
+    let inner = fill ? CGRect(origin: .zero, size: size) : box
+    let outer = fill ? box : CGRect(origin: .zero, size: size)
+    let bounds = inner.applying(CGAffineTransform(rotationAngle: clip.angle * .pi / 180))
+    precondition(bounds.width <= outer.width + 0.001 && bounds.height <= outer.height + 0.001)
+    precondition(min(abs(bounds.width - outer.width), abs(bounds.height - outer.height)) < 0.001)
+  }
+  print("Passed rotated asymmetric crop scaling, centering, fit and fill.")
+}
+
+do {
+  var backdrop = outgoingVideo
+  backdrop.length = 120
+  var label = Clip.annotation(.text, at: 0)
+  label.text = "STATIC"
+  label.length = 120
+  var p = Project()
+  p.clips = [backdrop, label]
+  let reference = transitionPixels(p, frame: 60, parts: p.clips)
+  for look in TransitionLook.allCases {
+    var a = Clip(kind: .video, start: 0, length: 60)
+    a.visualScale = 0.25
+    a.opacity = 0
+    var b = a
+    b.id = UUID()
+    b.start = 60
+    var pair = Project()
+    pair.clips = [a, b]
+    try pair.setTransition(b.id, frames: 15, style: look)
+    pair.clips = [backdrop] + pair.clips + [label]
+    precondition(transitionPixels(pair, frame: 60, parts: pair.clips) == reference, "Unrelated seam: \(look)")
+    a.startEffect = ClipEdgeEffect(style: look, frames: 15)
+    a.endEffect = ClipEdgeEffect(style: look, frames: 15)
+    p.clips = [backdrop, a, label]
+    for frame in [7, 52] {
+      precondition(transitionPixels(p, frame: frame, parts: p.clips) == reference, "Unrelated edge: \(look)")
+    }
+  }
+  var left = Clip(kind: .video, start: 0, length: 60)
+  left.startEffect = ClipEdgeEffect(style: .dissolve, frames: 15)
+  left.visualScale = 0.25
+  left.x = 0.25
+  var right = left
+  right.id = UUID()
+  right.x = 0.75
+  p.clips = [left, right]
+  let half = transitionPixels(p, frame: 7, parts: p.clips)
+  let full = transitionPixels(p, frame: 20, parts: p.clips)
+  for x in [60, 180] {
+    let mid = rgbAt(half, x, 80)
+    let end = rgbAt(full, x, 80)
+    precondition(zip(mid, end).allSatisfy { abs(2 * Int($0) - Int($1)) <= 2 })
+  }
+  print("Passed per-layer isolation for every video seam, head and tail, plus simultaneous independent fades.")
+}
+
+do {
+  for quality in ExportQuality.allCases {
+    let settings = ExportSettings(quality: quality)
+    for frames in [1, settings.fullSampleLimit, settings.fullSampleLimit + 1, 120 * fps, 7200 * fps] {
+      let ranges = settings.sampleRanges(frames: frames)
+      precondition(ranges.allSatisfy { !$0.isEmpty && $0.lowerBound >= 0 && $0.upperBound <= frames })
+      precondition(zip(ranges, ranges.dropFirst()).allSatisfy { $0.upperBound <= $1.lowerBound })
+      if frames <= settings.fullSampleLimit { precondition(ranges == [0..<frames]) }
+    }
+  }
+  print("Passed export sampling coverage and non-overlap for short and long timelines.")
+}
+
+do {
+  var p = Project()
+  let media = Media(path: "/sample.caf", frames: 300, video: false, audio: true)
+  p.assets = [media]
+  var muted = Clip(kind: .audio, asset: media.id, start: 5 * fps, length: fps)
+  muted.volume = 0
+  p.clips = [Clip(kind: .audio, asset: media.id, start: fps, length: 2 * fps),
+             Clip(kind: .audio, asset: media.id, start: 0, length: 2 * fps), muted]
+  precondition(ExportSettings().audioBytes(for: p) == 3 * ExportSettings.audioBitrate / 8)
+  print("Passed mixed-track audio size accounting for overlaps, silence and mute.")
+}
+
+do {
+  // A visible picture-in-picture clip must not move either of its neighbours.
+  var background = outgoingVideo
+  background.length = 120
+  var inset = Clip(kind: .video, start: 0, length: 60)
+  inset.visualScale = 0.22
+  var foreground = Clip(kind: .video, start: 0, length: 120)
+  foreground.visualScale = 0.1
+  foreground.x = 0.1
+  var p = Project()
+  func pixels(_ preview: Bool, _ clips: [Clip], at frame: Int) -> [UInt8] {
+    let g = bitmap(240, 160)!
+    FramePainter(p, size, preview: preview).paint(g, frame: frame, active: clips) { id in
+      Picture(image: id == foreground.id ? redFrame : (id == background.id ? image : alternateImage))
+    }
+    return Array(UnsafeBufferPointer(start: g.data!.assumingMemoryBound(to: UInt8.self), count: 240 * 160 * 4))
+  }
+  for preview in [true, false] {
+    let reference = pixels(preview, [background, foreground], at: 7)
+    for look in TransitionLook.allCases {
+      inset.startEffect = ClipEdgeEffect(style: look, frames: 15)
+      p.clips = [background, inset, foreground]
+      let mid = pixels(preview, p.clips, at: 7)
+      for (x, y) in [(24, 80), (5, 5), (234, 154)] {
+        precondition(rgbAt(mid, x, y) == rgbAt(reference, x, y), "Unrelated video layer moved during \(look)")
+      }
+      precondition(pixels(preview, p.clips, at: 0) == reference)
+      precondition(pixels(preview, p.clips, at: 14) != reference)
+    }
+  }
+  print("Passed visible picture-in-picture transitions with independent front and back video tracks.")
+}

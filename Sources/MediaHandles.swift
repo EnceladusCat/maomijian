@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MediaHandles: View {
   let editor: Editor
+  @ObservedObject var scaling: MediaScaling
   let clip: Clip
   let canvas: CGSize
   let aspect: Double
@@ -17,7 +18,7 @@ struct MediaHandles: View {
   private var audioLevel: Double { editor.audioMotionLevel(for: clip, at: frame) }
 
   var body: some View {
-    let edit = draft ?? clip
+    let edit = draft ?? scaling.draft.flatMap { $0.id == clip.id ? $0 : nil } ?? clip
     let geometry = VisualGeometry(clip: edit, canvas: canvas, aspect: aspect)
     let box = geometry.visible
     let placement = edit.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)

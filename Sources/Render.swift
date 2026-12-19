@@ -673,54 +673,64 @@ final class FramePainter {
     }
   }
 
+  private struct LayerTransition {
+    let look: TransitionLook
+    let progress: Double
+    let before: [Clip]
+    let after: [Clip]
+    let edge: ClipEnd?
+  }
+
   func paint(
     _ g: CGContext, frame: Int, active: [Clip], sourceForCanvas source: (UUID, CGSize) -> Picture?
   ) {
-    let videos = backToFront(active.filter { $0.kind == .video })
-    if let incoming = videos.last(where: { c in
-      c.from != nil && c.blend > 0 && frame >= c.blendStart && frame < c.blendStart + c.blend
-        && videos.contains(where: { $0.id == c.from })
-    }), let previous = videos.first(where: { $0.id == incoming.from }) {
-      let progress = bound(
-        Double(frame - incoming.blendStart) / Double(max(1, incoming.blend - 1)), 0, 1)
+    // Replace each affected track slot by one composited layer. Other tracks
+    // are painted exactly once in their normal order, even during two overlaps.
+    var layers = [UUID: LayerTransition]()
+    var consumed = Set<UUID>()
+    let videos = active.filter { $0.kind == .video }
+    for incoming in videos where incoming.from != nil && incoming.blend > 0
+      && frame >= incoming.blendStart && frame < incoming.blendStart + incoming.blend
+    {
+      guard let previous = videos.first(where: { $0.id == incoming.from }) else { continue }
+      let progress = bound(Double(frame - incoming.blendStart) / Double(max(1, incoming.blend - 1)), 0, 1)
       let cut = incoming.start + (incoming.fixedCutOffset ?? 0)
       let beforeMembers = incoming.fixedCutOffset == nil ? [] : groupMembers.ending(with: previous, at: cut)
       let afterMembers = incoming.fixedCutOffset == nil ? [] : groupMembers.starting(with: incoming, at: cut)
-      let beforeIDs = Set(beforeMembers.map(\.id))
-      let afterIDs = Set(afterMembers.map(\.id))
-      var outgoing = active.filter { part in
-        if afterIDs.contains(part.id) { return false }
-        return beforeIDs.contains(part.id) || (part.kind == .video ? part.id != incoming.id : part.start < cut)
+      let beforeIDs = Set(beforeMembers.map(\.id)).union([previous.id])
+      let afterIDs = Set(afterMembers.map(\.id)).union([incoming.id])
+      let ids = beforeIDs.union(afterIDs)
+      guard consumed.isDisjoint(with: ids) else { continue }
+      let outgoing = holdingArtwork(active.filter { beforeIDs.contains($0.id) }, atEdge: beforeMembers)
+      let entering = holdingArtwork(active.filter { afterIDs.contains($0.id) }, atEdge: afterMembers)
+      if previous.unmodifiedFullFrame && incoming.unmodifiedFullFrame
+        && active.allSatisfy({ $0.kind == .caption || ids.contains($0.id) }) {
+        paintTransition(incoming.transitionStyle, at: frame, progress: progress, outgoing: outgoing,
+                        entering: entering, in: g, source: source)
+        // Playback composites captions separately. Keep the same transition
+        // path on export even when captions are supplied inline.
+        if active.contains(where: { $0.kind == .caption }) {
+          paintCaptions(g, frame: frame, active: active)
+        }
+        return
       }
-      var entering = active.filter { part in
-        if beforeIDs.contains(part.id) { return false }
-        return afterIDs.contains(part.id) || (part.kind == .video
-          ? part.id != incoming.from
-          : (incoming.fixedCutOffset != nil
-            ? part.end > cut
-            : part.start >= cut || part.end > cut + incoming.blend))
-      }
-      if frame >= cut, !beforeMembers.isEmpty { outgoing = holdingArtwork(outgoing, atEdge: beforeMembers) }
-      if frame < cut, !afterMembers.isEmpty { entering = holdingArtwork(entering, atEdge: afterMembers) }
-      paintTransition(
-        incoming.transitionStyle, at: frame, progress: progress, outgoing: outgoing,
-        entering: entering, in: g, source: source)
-      return
+      consumed.formUnion(ids)
+      layers[frame < cut ? previous.id : incoming.id] = LayerTransition(
+        look: incoming.transitionStyle, progress: progress, before: outgoing, after: entering, edge: nil)
     }
     for clip in backToFront(active.filter {
       ($0.startEffect != nil || $0.endEffect != nil)
         && ($0.kind == .video || $0.groupID.map(sceneGroups.contains) == true)
     }).reversed() {
-      guard let edge = ActiveEdge(clip, at: frame, edges: transitionEdges) else { continue }
-      let other = active.filter { !edge.contains($0) }
-      paintTransition(
-        edge.look, at: frame, progress: edge.progress(at: frame),
-        outgoing: edge.side == .head ? other : active,
-        entering: edge.side == .head ? active : other,
-        edge: edge.side, in: g, source: source)
-      return
+      guard !consumed.contains(clip.id),
+        let edge = ActiveEdge(clip, at: frame, edges: transitionEdges) else { continue }
+      let parts = active.filter { !consumed.contains($0.id) && edge.contains($0) }
+      consumed.formUnion(parts.map(\.id))
+      layers[clip.id] = LayerTransition(look: edge.look, progress: edge.progress(at: frame),
+        before: edge.side == .tail ? parts : [], after: edge.side == .head ? parts : [], edge: edge.side)
     }
-    paintScene(g, frame: frame, active: active, source: source)
+    let visible = consumed.isEmpty ? active : active.filter { !consumed.contains($0.id) || layers[$0.id] != nil }
+    paintScene(g, frame: frame, active: visible, layers: layers, source: source)
   }
 
   private func backToFront(_ clips: [Clip]) -> [Clip] {
@@ -730,18 +740,12 @@ final class FramePainter {
 
   private func paintTransition(
     _ look: TransitionLook, at frame: Int, progress: Double, outgoing: [Clip],
-    entering: [Clip], edge: ClipEnd? = nil, in g: CGContext, artworkOnly: Bool = false,
+    entering: [Clip], edge: ClipEnd? = nil, in g: CGContext, isolated: Bool = false,
     source: (UUID, CGSize) -> Picture?
   ) {
     func paint(_ clips: [Clip], in target: CGContext) {
-      if artworkOnly {
-        target.saveGState()
-        prepareCanvas(target)
-        for clip in clips { paintArtwork(clip, frame: frame, in: target) }
-        target.restoreGState()
-      } else {
-        paintScene(target, frame: frame, active: clips, source: source)
-      }
+      guard !clips.isEmpty || !isolated else { return }
+      paintScene(target, frame: frame, active: clips, isolated: isolated, source: source)
     }
     if progress <= 0 || progress >= 1 {
       paint(progress <= 0 ? outgoing : entering, in: g)
@@ -749,8 +753,8 @@ final class FramePainter {
     }
     let rect = CGRect(origin: .zero, size: size)
     // Keep erasing and additive blends on the transition's own transparent layer.
-    if artworkOnly { g.beginTransparencyLayer(auxiliaryInfo: nil) }
-    defer { if artworkOnly { g.endTransparencyLayer() } }
+    if isolated { g.beginTransparencyLayer(auxiliaryInfo: nil) }
+    defer { if isolated { g.endTransparencyLayer() } }
     if look == .dissolve {
       func fullFrame(_ parts: [Clip]) -> CGImage? {
         guard parts.count == 1, let clip = parts.first, clip.unmodifiedFullFrame,
@@ -762,7 +766,7 @@ final class FramePainter {
       let mix = ease(progress)
       g.saveGState()
       defer { g.restoreGState() }
-      if !artworkOnly {
+      if !isolated {
         if let before = fullFrame(outgoing) { g.draw(before, in: rect) }
         else { paint(outgoing, in: g) }
         if let after = fullFrame(entering) {
@@ -775,7 +779,7 @@ final class FramePainter {
         if progress >= 0.5 { paint(entering, in: g) }
         return
       }
-      if artworkOnly, !outgoing.isEmpty {
+      if isolated, !outgoing.isEmpty {
         paint(outgoing, in: scene)
         if let before = scene.makeImage() {
           g.setAlpha(1 - mix)
@@ -784,7 +788,7 @@ final class FramePainter {
         scene.clear(rect)
         g.setBlendMode(.plusLighter)
       }
-      if !artworkOnly || !entering.isEmpty {
+      if !isolated || !entering.isEmpty {
         paint(entering, in: scene)
         if let after = scene.makeImage() {
           g.setAlpha(mix)
@@ -807,7 +811,7 @@ final class FramePainter {
       } else {
         g.clip(to: rect.insetBy(dx: rect.width * (1 - amount) / 2, dy: 0))
       }
-      if artworkOnly { g.clear(rect) }
+      if isolated { g.clear(rect) }
       // A zoom lens reads pixels outside the mask, so it needs the whole scene.
       if inside.contains(where: { $0.kind == .zoom }),
         let scene = bitmap(Int(size.width), Int(size.height))
@@ -826,7 +830,7 @@ final class FramePainter {
     {
       reduced.paintTransition(
         look, at: frame, progress: progress, outgoing: outgoing, entering: entering,
-        in: surface, artworkOnly: artworkOnly, source: source)
+        edge: edge, in: surface, isolated: isolated, source: source)
       if let image = surface.makeImage() {
         g.saveGState()
         g.interpolationQuality = .low
@@ -842,7 +846,7 @@ final class FramePainter {
       return
     }
     func snapshot(_ parts: [Clip]) -> CGImage? {
-      if artworkOnly { scene.clear(rect) }
+      if isolated { scene.clear(rect) }
       paint(parts, in: scene)
       return scene.makeImage()
     }
@@ -890,12 +894,12 @@ final class FramePainter {
       let edge = sin(travel * .pi)
       let width = max(1, size.width * abs(cos(travel * .pi)))
       let face = CGRect(x: (size.width - width) / 2, y: 0, width: width, height: size.height)
-      if !artworkOnly {
+      if !isolated {
         composite.setFillColor(ink(project.background))
         composite.fill(rect)
       }
       drawScene(travel < 0.5 ? outgoing : entering, in: composite, rect: face)
-      if artworkOnly { composite.setBlendMode(.sourceAtop) }
+      if isolated { composite.setBlendMode(.sourceAtop) }
       composite.setFillColor(ink("#000000", edge * 0.45))
       composite.fill(face)
       if let image = composite.makeImage() {
@@ -904,11 +908,11 @@ final class FramePainter {
     case .zoom:
       let mix = ease((progress - 0.36) / 0.28)
       if mix < 1 {
-        if artworkOnly { composite.setAlpha(1 - mix) }
+        if isolated { composite.setAlpha(1 - mix) }
         drawScene(outgoing, in: composite, rect: rect)
       }
       if mix > 0 {
-        if artworkOnly { composite.setBlendMode(.plusLighter) }
+        if isolated { composite.setBlendMode(.plusLighter) }
         composite.setAlpha(mix)
         drawScene(entering, in: composite, rect: rect)
       }
@@ -938,7 +942,7 @@ final class FramePainter {
       TransitionEffects.draw(
         look, before: before, after: after,
         progress: progress, in: g, scratch: composite, canvas: rect, preview: preview,
-        transparent: artworkOnly)
+        transparent: isolated)
     }
   }
   func paintCaptions(_ g: CGContext, frame: Int, active: [Clip]) {
@@ -1162,7 +1166,7 @@ final class FramePainter {
     {
       if c.id == (frame < join.frame ? before.id : after.id) {
         let progress = Double(frame - join.range.lowerBound) / Double(max(1, join.range.count - 1))
-        paintArtworkTransition(after.transitionStyle, progress: progress, frame: frame,
+        paintIsolatedTransition(after.transitionStyle, progress: progress, frame: frame,
           before: [before], after: [after], in: g, source: source)
       }
       return
@@ -1179,12 +1183,12 @@ final class FramePainter {
   private func paintArtworkEdge(
     _ edge: ActiveEdge, parts: [Clip], frame: Int, in g: CGContext, source: (UUID, CGSize) -> Picture?
   ) {
-    paintArtworkTransition(edge.look, progress: edge.progress(at: frame), frame: frame,
+    paintIsolatedTransition(edge.look, progress: edge.progress(at: frame), frame: frame,
       before: edge.side == .tail ? parts : [], after: edge.side == .head ? parts : [],
       edge: edge.side, in: g, source: source)
   }
 
-  private func paintArtworkTransition(
+  private func paintIsolatedTransition(
     _ look: TransitionLook, progress: Double, frame: Int, before: [Clip], after: [Clip],
     edge: ClipEnd? = nil, in g: CGContext, source: (UUID, CGSize) -> Picture?
   ) {
@@ -1194,22 +1198,27 @@ final class FramePainter {
     g.translateBy(x: 0, y: size.height)
     g.scaleBy(x: 1, y: -1)
     paintTransition(look, at: frame, progress: progress, outgoing: before, entering: after, edge: edge,
-      in: g, artworkOnly: true, source: source)
+      in: g, isolated: true, source: source)
   }
 
-  private func paintScene(_ g: CGContext, frame: Int, active: [Clip], source: (UUID, CGSize) -> Picture?) {
+  private func paintScene(
+    _ g: CGContext, frame: Int, active: [Clip], layers: [UUID: LayerTransition] = [:],
+    isolated: Bool = false, source: (UUID, CGSize) -> Picture?
+  ) {
     let W = size.width
     let H = size.height
     let r = CGRect(origin: .zero, size: size)
     g.saveGState()
     defer { g.restoreGState() }
-    g.setFillColor(ink(project.background))
-    g.fill(r)
+    if !isolated {
+      g.setFillColor(ink(project.background))
+      g.fill(r)
+    }
     prepareCanvas(g)
     let ordered = backToFront(active)
     var artworkSeams: [UUID: ArtworkGroupSeam] = [:]
     var paintedSeams = Set<UUID>()
-    if !groupedArtworkJoins.isEmpty {
+    if !isolated && !groupedArtworkJoins.isEmpty {
       let activeIDs = Set(active.map(\.id))
       for clip in ordered {
         guard let seam = groupedArtworkJoins[clip.id], seam.join.range.contains(frame),
@@ -1220,7 +1229,7 @@ final class FramePainter {
     }
     var artworkEdges: [UUID: ActiveEdge] = [:]
     var artworkParts: [UUID: [Clip]] = [:]
-    if !artworkEdgeGroups.isEmpty {
+    if !isolated && !artworkEdgeGroups.isEmpty {
       for clip in ordered.reversed() where artworkSeams[clip.id] == nil {
         guard let group = clip.groupID, artworkEdgeGroups.contains(group), artworkEdges[group] == nil,
           let edge = ActiveEdge(clip, at: frame, edges: transitionEdges) else { continue }
@@ -1234,12 +1243,18 @@ final class FramePainter {
         }
       }
     }
+    func paintLayer(_ layer: LayerTransition) {
+      paintIsolatedTransition(layer.look, progress: layer.progress, frame: frame,
+        before: layer.before, after: layer.after, edge: layer.edge, in: g, source: source)
+    }
     func paintOverlay(_ clip: Clip) {
-      if let seam = artworkSeams[clip.id] {
+      if isolated { paintArtwork(clip, frame: frame, in: g) }
+      else if let layer = layers[clip.id] { paintLayer(layer) }
+      else if let seam = artworkSeams[clip.id] {
         if paintedSeams.insert(seam.join.id).inserted {
           let span = seam.join.range
           let progress = Double(frame - span.lowerBound) / Double(max(1, span.count - 1))
-          paintArtworkTransition(seam.join.after.transitionStyle, progress: progress, frame: frame,
+          paintIsolatedTransition(seam.join.after.transitionStyle, progress: progress, frame: frame,
             before: backToFront(seam.outgoing), after: backToFront(seam.entering), in: g, source: source)
         }
       } else if let group = clip.groupID, let edge = artworkEdges[group], edge.contains(clip),
@@ -1251,6 +1266,7 @@ final class FramePainter {
       }
     }
     func paintVideo(_ c: Clip) {
+      if let layer = layers[c.id] { paintLayer(layer); return }
       if let picture = source(c.id, size) { paintFootage(c, picture: picture, frame: frame, in: g) }
     }
     func paintLenses(_ lenses: [Clip]) {

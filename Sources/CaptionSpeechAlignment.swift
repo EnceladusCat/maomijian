@@ -27,6 +27,20 @@ enum CaptionSpeechAlignment {
     }
   }
 
+  // Recheck each result independently. A stale or malformed cue must not
+  // invalidate the rest of the batch or overwrite an earlier good alignment.
+  static func updates(for clips: [Clip], from aligned: [Clip]) -> [UUID: CaptionSpeechTiming] {
+    let matches = Dictionary(uniqueKeysWithValues: aligned.map { ($0.id, $0) })
+    var updates = [UUID: CaptionSpeechTiming]()
+    for clip in clips where clip.kind == .caption {
+      guard let match = matches[clip.id], clip.start == match.start, clip.length == match.length,
+        let timing = match.alignedCaptionSpeech, timing.valid,
+        timing.text.utf16.elementsEqual(clip.text.utf16) else { continue }
+      updates[clip.id] = timing
+    }
+    return updates
+  }
+
   private static func letters(in text: some StringProtocol) -> [String] {
     text.compactMap { letter in
       guard letter.isLetter || letter.isNumber else { return nil }
@@ -55,8 +69,14 @@ enum CaptionSpeechAlignment {
     tokenizer.string = text
     var target = [String]()
     var words = [(first: Int, prefix: Int)]()
+    var consumed = text.startIndex
     tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-      let word = letters(in: text[range])
+      // NLTokenizer can emit "15.3" followed by the nested "3". Reusing
+      // that suffix duplicates both the match target and the UTF-16 endpoint.
+      let start = max(consumed, range.lowerBound)
+      guard start < range.upperBound else { return true }
+      consumed = range.upperBound
+      let word = letters(in: text[start..<consumed])
       if !word.isEmpty {
         words.append((target.count, range.upperBound.utf16Offset(in: text)))
         target += word
