@@ -1,4 +1,5 @@
 import CoreImage
+import Darwin
 import simd
 
 enum BackgroundKey {
@@ -176,10 +177,32 @@ enum BackgroundKey {
       let line = pixels.advanced(by: row * stride)
       var x = left
       while x <= right {
+        // Adjacent spans often cover a whole row that has already been tested.
+        if mask[x] != 0 {
+          guard let next = memchr(mask + x, 0, right - x + 1) else { break }
+          x = mask.distance(to: next.assumingMemoryBound(to: UInt8.self))
+        }
         guard take(x, mask: mask, line: line) else { x += 1; continue }
         var start = x
         while start > 0 && take(start - 1, mask: mask, line: line) { start -= 1 }
         x += 1
+        // A flat, fully keyed run is connected to the seed on its left.
+        // Leave visited pixels, holes and the feathered fringe to take().
+        if strength == 1 {
+          let keyRun = SIMD4<UInt32>(repeating: opaqueKey)
+          let first = x
+          while x <= width - 4,
+            UnsafeRawPointer(mask + x).loadUnaligned(as: UInt32.self) == 0,
+            UnsafeRawPointer(line + x).loadUnaligned(as: SIMD4<UInt32>.self) == keyRun
+          {
+            x += 4
+          }
+          if x > first {
+            (line + first).update(repeating: 0, count: x - first)
+            (mask + first).update(repeating: 1, count: x - first)
+            changed = true
+          }
+        }
         while x < width && take(x, mask: mask, line: line) { x += 1 }
         pending.append(Span(row: row, left: start, right: x - 1))
       }

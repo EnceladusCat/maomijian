@@ -115,6 +115,7 @@ struct InspectorHost: NSViewRepresentable {
   func updateNSView(_ view: NSView, context: Context) {}
 }
 struct Inspector: View {
+  @State private var keepAdjacent = false
   @ObservedObject var e: Editor
   func num(
     _ label: String, _ c: Clip, _ key: WritableKeyPath<Clip, Double>, _ factor: Double,
@@ -842,6 +843,19 @@ struct Inspector: View {
             if e.canGroup { Button(L("编组"), action: e.groupSelection) }
             if e.canUngroup { Button(L("取消编组"), action: e.ungroupSelection) }
             let clips = e.selectedClips
+            if let first = clips.first {
+              let ids = Set(clips.map(\.id))
+              Divider()
+              Toggle(L("相邻片段保持相接"), isOn: $keepAdjacent)
+                .help(L("只移动同一轨道上原本相接的所选片段，保留每组首个片段的起点。"))
+              NumberRow(
+                label: L("统一时长"), value: Double(first.length) / Double(fps),
+                range: 1.0 / Double(fps)...Double(maxFrames) / Double(fps), unit: L("秒"), precision: 3,
+                mixed: clips.contains { $0.length != first.length }
+              ) { seconds in
+                e.adjustDuration(ids, frames: Int((seconds * Double(fps)).rounded()), keepAdjacent: keepAdjacent)
+              }
+            }
             let animated = clips.filter(\.supportsMotion)
             if !animated.isEmpty {
               Divider()

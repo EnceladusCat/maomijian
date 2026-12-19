@@ -8,9 +8,10 @@ enum CaptionSpeechAlignment {
   }
 
   static func align(_ captions: [Clip], speech: [RecognizedSpeech], offset: Int) -> [Clip] {
+    let folder = LetterFolder()
     let timed = speech.filter { $0.hasWordTiming && $0.start.isFinite && $0.end.isFinite && $0.start < $0.end }
     let voice: [Sound] = timed.sorted { $0.start < $1.start }.flatMap { run in
-      return letters(in: run.text).map {
+      return folder.letters(in: run.text).map {
         Sound(letter: $0, start: Double(offset) + run.start * Double(fps),
               end: Double(offset) + run.end * Double(fps))
       }
@@ -20,7 +21,7 @@ enum CaptionSpeechAlignment {
       guard !Task.isCancelled else { return nil }
       let start = Double(clip.start), end = Double(clip.end)
       let context = voice[lowerBound(voice, start - 0.4 * Double(fps))..<lowerBound(voice, end + 0.4 * Double(fps))]
-      guard let timing = align(clip, voice: context, tokenizer: tokenizer) else { return nil }
+      guard let timing = align(clip, voice: context, tokenizer: tokenizer, folder: folder) else { return nil }
       var result = clip
       result.captionSpeech = timing
       return result
@@ -41,10 +42,22 @@ enum CaptionSpeechAlignment {
     return updates
   }
 
-  private static func letters(in text: some StringProtocol) -> [String] {
-    text.compactMap { letter in
-      guard letter.isLetter || letter.isNumber else { return nil }
-      return String(letter).folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: nil)
+  // Share the same normalization across the recognition and caption passes.
+  // Cache only single scalars so composed and decomposed input never alias.
+  private final class LetterFolder {
+    private var folded = [Unicode.Scalar: String]()
+
+    func letters(in text: some StringProtocol) -> [String] {
+      text.compactMap { letter in
+        guard letter.isLetter || letter.isNumber else { return nil }
+        let scalars = letter.unicodeScalars
+        let key = scalars.count == 1 ? scalars.first : nil
+        if let key, let value = folded[key] { return value }
+        let value = String(letter).folding(
+          options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: nil)
+        if let key { folded[key] = value }
+        return value
+      }
     }
   }
 
@@ -57,7 +70,9 @@ enum CaptionSpeechAlignment {
     return low
   }
 
-  private static func align(_ clip: Clip, voice: ArraySlice<Sound>, tokenizer: NLTokenizer) -> CaptionSpeechTiming? {
+  private static func align(
+    _ clip: Clip, voice: ArraySlice<Sound>, tokenizer: NLTokenizer, folder: LetterFolder
+  ) -> CaptionSpeechTiming? {
     guard !voice.isEmpty, voice.count < 1500 else { return nil }
     let heard = Array(voice)
     func overlapsCue(_ sound: Sound) -> Bool {
@@ -76,7 +91,7 @@ enum CaptionSpeechAlignment {
       let start = max(consumed, range.lowerBound)
       guard start < range.upperBound else { return true }
       consumed = range.upperBound
-      let word = letters(in: text[start..<consumed])
+      let word = folder.letters(in: text[start..<consumed])
       if !word.isEmpty {
         words.append((target.count, range.upperBound.utf16Offset(in: text)))
         target += word

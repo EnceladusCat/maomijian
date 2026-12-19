@@ -40,6 +40,7 @@ enum CaptionSegmentation {
   ]
   private static let clausesByInitial = Dictionary(grouping: clauseStarts) { $0.first! }
   private static let commonPhrases = [
+    "算力", "自研模型", "基础模型", "人工智能", "技术边界", "成本红利", "资本开支", "数据中心", "订阅费", "护城河", "议价权", "市盈率", "血本无归",
     "什么时候", "什么地方", "怎么回事", "多少时间", "多少钱", "多长时间", "多大程度",
     "有多少", "有多大", "是不是", "能不能", "会不会", "有没有", "可不可以", "能否",
     "不一定", "至少", "不只是", "不仅仅", "主要是", "取决于", "由于", "否则", "也可以",
@@ -96,8 +97,8 @@ enum CaptionSegmentation {
   ) -> [Clip] {
     let english = language.hasPrefix("en")
     var glyphs = timeline(segments, duration: duration, english: english)
-    if english {
-      glyphs = corrected(glyphs, terms: terms, titles: titles, overrides: overrides)
+    if english || language == "zh-CN" {
+      glyphs = corrected(glyphs, english: english, terms: terms, titles: titles, overrides: overrides)
     }
     guard !glyphs.isEmpty else { return [] }
     let text = String(glyphs.map(\.value))
@@ -150,16 +151,24 @@ enum CaptionSegmentation {
   }
 
   private static func corrected(
-    _ glyphs: [TimedCharacter], terms: [String], titles: [String], overrides: [String]
+    _ glyphs: [TimedCharacter], english: Bool, terms: [String], titles: [String], overrides: [String]
   ) -> [TimedCharacter] {
     let source = String(glyphs.map(\.value))
     guard source.count == glyphs.count else { return glyphs }
-    let edits = EnglishCaptionCorrection.edits(in: source, terms: terms, titles: titles, overrides: overrides)
+    let edits: [EnglishCaptionCorrection.Edit]
+    if english {
+      edits = EnglishCaptionCorrection.edits(in: source, terms: terms, titles: titles, overrides: overrides)
+    } else {
+      edits = MandarinCaptionCorrection.edits(in: source, terms: terms, titles: titles, overrides: overrides)
+        .map { .init(range: $0.range, words: [$0.value]) }
+    }
     guard !edits.isEmpty else { return glyphs }
     var result = [TimedCharacter]()
     var cursor = 0
     for edit in edits {
-      let spans = glyphs[edit.range].split { $0.value.isWhitespace }
+      let selection = glyphs[edit.range]
+      guard zip(selection, selection.dropFirst()).allSatisfy({ $1.start - $0.end < 0.45 }) else { continue }
+      let spans = english ? selection.split { $0.value.isWhitespace } : [selection]
       guard spans.count == edit.words.count, zip(spans, spans.dropFirst()).allSatisfy({
         $1.first!.start - $0.last!.end < 0.45
       }) else { continue }
@@ -169,7 +178,7 @@ enum CaptionSegmentation {
         for (index, letter) in word.enumerated() {
           let original = part[part.startIndex + index * part.count / word.count]
           result.append(TimedCharacter(value: letter, start: start + Double(index) * span,
-            end: start + Double(index + 1) * span, speechStart: original.speechStart))
+            end: start + Double(index + 1) * span, speechStart: original.speechStart ?? part.first?.speechStart))
         }
       }
       cursor = edit.range.upperBound
@@ -307,6 +316,9 @@ enum CaptionSegmentation {
     for range in quantities { protect(range) }
     var beforeMetric = Set<Int>()
     if chinese {
+      for match in CaptionScript.units.matches(in: text, range: textRange) {
+        if let range = Range(match.range, in: text) { protect(range, allowOverflowBreak: true) }
+      }
       for match in comparisonPhrase.matches(in: text, range: textRange) {
         if let range = Range(match.range, in: text) { protect(range, allowOverflowBreak: true) }
       }

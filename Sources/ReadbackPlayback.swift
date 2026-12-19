@@ -101,13 +101,15 @@ final class ReadbackPlayback {
       if reader == nil || reader?.status == .failed
         || (current.map { target < timestamp($0) || (target - timestamp($0)).seconds > 1 } ?? false)
       {
-        let lead = CMTime(value: 1, timescale: scrubbing ? 8 : 2)
+        // Start near the target for playback too. At 30 fps a half-second
+        // preroll otherwise decodes up to 16 frames before playback can move.
+        let lead = CMTime(value: 1, timescale: 8)
         guard open(near: target, lead: lead) else { return nil }
       }
       advance(to: target, scrubbing: scrubbing)
       // Sparse or variable frame-rate media may need a wider initial window.
-      if scrubbing, current == nil, open(near: target, lead: CMTime(value: 1, timescale: 2)) {
-        advance(to: target, scrubbing: true)
+      if current == nil, open(near: target, lead: CMTime(value: 1, timescale: 2)) {
+        advance(to: target, scrubbing: scrubbing)
       }
       guard let current, let buffer = CMSampleBufferGetImageBuffer(current) else { return nil }
       displayedBuffer = buffer

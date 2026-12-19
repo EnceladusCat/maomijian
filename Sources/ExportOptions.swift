@@ -18,9 +18,15 @@ final class ExportOptions: ObservableObject {
   private var pending: DispatchWorkItem?
   private var job: ExportJob?
   let project: Project
+  let coverage: ExportCoverage
+  var preliminaryBytes: Int64? {
+    guard !settings.screenCompression, coverage.gaps.isEmpty else { return nil }
+    return settings.estimatedBytes(for: project)
+  }
   init(settings: ExportSettings, project: Project) {
     self.settings = settings
     self.project = project
+    coverage = ExportCoverage(project)
     scheduleSample()
   }
 
@@ -37,11 +43,7 @@ final class ExportOptions: ObservableObject {
     if sampling { sampling = false }
   }
 
-  func sample() {
-    if sampling {
-      cancelSample()
-      return
-    }
+  private func sample() {
     pending?.cancel()
     pending = nil
     let task = ExportJob()
@@ -71,11 +73,16 @@ struct ExportSettingsView: View {
   var body: some View {
     let settings = options.settings
     let project = options.project
-    let bitrateEstimate = settings.screenCompression ? nil : settings.estimatedBytes(for: project)
+    let bitrateEstimate = options.preliminaryBytes
     let estimated = options.sampledBytes ?? bitrateEstimate
     let displayed = estimated.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
     VStack(alignment: .leading, spacing: 9) {
-      Text(L("导出 MP4")).font(.headline).padding(.bottom, 5)
+      HStack {
+        Text(L("导出 MP4")).font(.headline)
+        Spacer()
+        Text(L("导出时长")).foregroundStyle(UI.muted)
+        Text(tc(project.duration)).monospacedDigit().help(L("分:秒:帧"))
+      }.padding(.bottom, 5)
       HStack(spacing: 14) {
         Picker(
           L("分辨率"),
@@ -132,13 +139,9 @@ struct ExportSettingsView: View {
       }
       Divider()
       HStack {
-        Text(options.sampledBytes != nil ? L("抽样预计大小") : (settings.screenCompression ? L("预计文件大小") : L("按码率粗估")))
+        Text(options.sampledBytes != nil ? L("抽样预计大小") : (bitrateEstimate == nil ? L("预计文件大小") : L("按码率粗估")))
         Spacer()
         if options.sampling { ProgressView().controlSize(.small) }
-        if options.sampledBytes == nil {
-          Button(options.sampling ? L("停止抽样") : L("抽样估算"), action: options.sample)
-            .controlSize(.small)
-        }
         Text(displayed ?? L("待抽样"))
           .font(.system(size: 16, weight: .semibold, design: .monospaced))
           .foregroundStyle(UI.accent).accessibilityLabel(L("预计大小"))
@@ -158,6 +161,13 @@ struct ExportSettingsView: View {
   }
 
   private func estimateNote(settings: ExportSettings) -> String {
+    if let gap = options.coverage.longestGap {
+      if options.sampleError { return L("无法完成抽样，请重试或切换压缩档位。") }
+      if gap.upperBound < options.coverage.duration {
+        return L("画面空档 \(tc(gap.lowerBound)) – \(tc(gap.upperBound))，之后还有片段。")
+      }
+      return L("从 \(tc(gap.lowerBound)) 到结尾只有画布背景。")
+    }
     if options.sampleError {
       return settings.screenCompression ? L("无法完成抽样，请重试或切换压缩档位。") : L("无法完成抽样，当前显示码率估算。")
     }

@@ -29,7 +29,8 @@ struct RecordingRegion {
   mutating func begin(at point: CGPoint) {
     let grip: CGFloat = 10
     var mode = Mode.create
-    if rect.insetBy(dx: -grip, dy: -grip).contains(point) {
+    if (rect.minX - grip...rect.maxX + grip).contains(point.x),
+      (rect.minY - grip...rect.maxY + grip).contains(point.y) {
       let x = abs(point.x - rect.minX) <= grip ? -1 : abs(point.x - rect.maxX) <= grip ? 1 : 0
       let y = abs(point.y - rect.minY) <= grip ? -1 : abs(point.y - rect.maxY) <= grip ? 1 : 0
       mode = x == 0 && y == 0 ? .move : .resize(x: x, y: y)
@@ -39,27 +40,31 @@ struct RecordingRegion {
 
   mutating func update(to input: CGPoint) {
     guard let drag else { return }
-    let point = CGPoint(x: bound(input.x, 0, screen.width), y: bound(input.y, 0, screen.height))
+    // Measure from mouseDown, even when the press was off-center in a grip.
+    // Rounding the rectangle outwards would grow both axes on fractional moves.
+    let dx = (input.x - drag.point.x).rounded()
+    let dy = (input.y - drag.point.y).rounded()
     let minWidth = min(64, screen.width)
     let minHeight = min(64, screen.height)
     let start = drag.original
     switch drag.mode {
     case .move:
-      rect.origin = CGPoint(
-        x: bound(start.minX + point.x - drag.point.x, 0, screen.width - start.width),
-        y: bound(start.minY + point.y - drag.point.y, 0, screen.height - start.height))
+      rect = CGRect(origin: CGPoint(
+        x: bound(start.minX + dx, 0, screen.width - start.width),
+        y: bound(start.minY + dy, 0, screen.height - start.height)), size: start.size)
     case .create:
-      let new = CGRect(x: min(point.x, drag.point.x), y: min(point.y, drag.point.y),
-        width: abs(point.x - drag.point.x), height: abs(point.y - drag.point.y))
+      let x = bound(drag.point.x.rounded(), 0, screen.width)
+      let y = bound(drag.point.y.rounded(), 0, screen.height)
+      let new = CGRect(x: x, y: y, width: bound(x + dx, 0, screen.width) - x,
+        height: bound(y + dy, 0, screen.height) - y).standardized
       if new.width >= minWidth && new.height >= minHeight { rect = new }
     case .resize(let x, let y):
-      let left = x < 0 ? min(point.x, start.maxX - minWidth) : start.minX
-      let right = x > 0 ? max(point.x, start.minX + minWidth) : start.maxX
-      let top = y < 0 ? min(point.y, start.maxY - minHeight) : start.minY
-      let bottom = y > 0 ? max(point.y, start.minY + minHeight) : start.maxY
+      let left = x < 0 ? bound(start.minX + dx, 0, start.maxX - minWidth) : start.minX
+      let right = x > 0 ? bound(start.maxX + dx, start.minX + minWidth, screen.width) : start.maxX
+      let top = y < 0 ? bound(start.minY + dy, 0, start.maxY - minHeight) : start.minY
+      let bottom = y > 0 ? bound(start.maxY + dy, start.minY + minHeight, screen.height) : start.maxY
       rect = CGRect(x: left, y: top, width: right - left, height: bottom - top)
     }
-    rect = rect.integral.intersection(screen)
   }
 
   mutating func end() { drag = nil }
@@ -67,7 +72,12 @@ struct RecordingRegion {
 
 final class RecordingRegionView: NSView {
   private(set) var region: RecordingRegion
-  var useRegion = false { didSet { needsDisplay = true } }
+  var useRegion = false {
+    didSet {
+      if !useRegion { region.end() }
+      needsDisplay = true
+    }
+  }
 
   init(size: CGSize) {
     region = RecordingRegion(size: size)
@@ -103,13 +113,23 @@ final class RecordingRegionView: NSView {
   }
 
   override func mouseDown(with event: NSEvent) {
+    guard useRegion else { return }
     region.begin(at: convert(event.locationInWindow, from: nil))
   }
 
   override func mouseDragged(with event: NSEvent) {
-    region.update(to: convert(event.locationInWindow, from: nil))
-    needsDisplay = true
+    updateDrag(with: event)
   }
 
-  override func mouseUp(with event: NSEvent) { region.end() }
+  private func updateDrag(with event: NSEvent) {
+    let before = region.rect
+    region.update(to: convert(event.locationInWindow, from: nil))
+    if region.rect != before { needsDisplay = true }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    // AppKit may coalesce the last few drag events before the release.
+    updateDrag(with: event)
+    region.end()
+  }
 }

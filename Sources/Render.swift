@@ -404,6 +404,32 @@ private func horizontalExposure(_ a: CGContext, radius: Double) -> CGImage? {
 }
 private let slideFeather = CGGradient(
   colorsSpace: rgb, colors: [ink("#FFFFFF", 0), ink("#FFFFFF")] as CFArray, locations: [0, 1])!
+// Keep just one filtered video frame per export. Comparing decoded pixels also
+// covers repeated frames in screen recordings with variable frame rates.
+private final class FilteredVideoFrame {
+  let clip: UUID
+  let filters: [ClipFilter]
+  let pixels: CFData
+  let width: Int, height: Int, stride: Int
+  let ready = DispatchGroup()
+  var result: CGImage?
+
+  init(_ image: CGImage, _ pixels: CFData, _ clip: UUID, _ filters: [ClipFilter]) {
+    self.clip = clip
+    self.filters = filters
+    self.pixels = pixels
+    width = image.width
+    height = image.height
+    stride = image.bytesPerRow
+    ready.enter()
+  }
+
+  func matches(_ image: CGImage, _ data: CFData, _ id: UUID, _ effects: [ClipFilter]) -> Bool {
+    clip == id && filters == effects && image.width == width && image.height == height
+      && image.bytesPerRow == stride && CFEqual(data, pixels)
+  }
+}
+
 final class FramePainter {
   let size: CGSize
   let project: Project
@@ -571,7 +597,7 @@ final class FramePainter {
   }
 
   private func filteredImage(
-    _ source: CGImage, clipID: UUID, filters: [ClipFilter], cacheable: Bool, variant: Int = 0
+    _ source: CGImage, clipID: UUID, filters: [ClipFilter], cacheable: Bool, variant: Int = 0, exportVideo: Bool = false
   ) -> CGImage {
     let styles = filters.filter { $0.look != .camera }
     guard !styles.isEmpty else { return source }
@@ -582,7 +608,8 @@ final class FramePainter {
         case .backgroundKey:
           return BackgroundKey.image(image, sensitivity: filter.sensitivity, strength: filter.amount,
             color: filter.keyColor, outsideOnly: filter.outsideOnly)
-        default: return FootageLook.image(image, look: filter.look, amount: filter.amount)
+        default:
+          return FootageLook.image(image, look: filter.look, amount: filter.amount, exportVideo: exportVideo)
         }
       }
     }
@@ -1106,11 +1133,41 @@ final class FramePainter {
     return g.makeImage()
   }
 
+  private var lastFilteredVideo: FilteredVideoFrame?
+  private let videoFilterLock = NSLock()
+
+  private func filteredVideo(_ image: CGImage, clip: Clip, filters: [ClipFilter]) -> CGImage {
+    func render() -> CGImage {
+      filteredImage(image, clipID: clip.id, filters: filters, cacheable: false,
+                    exportVideo: !preview && !filters.contains(where: { $0.look == .backgroundKey }))
+    }
+    guard !preview, filters.contains(where: { $0.look != .camera }),
+      image.bitmapInfo.rawValue == bgra, image.bitsPerPixel == 32, image.colorSpace == rgb,
+      image.bytesPerRow * image.height <= 32 * 1024 * 1024,
+      let data = image.dataProvider?.data, CFDataGetLength(data) >= image.bytesPerRow * image.height else { return render() }
+    // Only the owner computes a miss. Never wait for another worker under the lock.
+    videoFilterLock.lock()
+    if let last = lastFilteredVideo, last.matches(image, data, clip.id, filters) {
+      videoFilterLock.unlock()
+      last.ready.wait()
+      return last.result ?? render()
+    }
+    let entry = FilteredVideoFrame(image, data, clip.id, filters)
+    lastFilteredVideo = entry
+    videoFilterLock.unlock()
+    let result = render()
+    entry.result = result
+    entry.ready.leave()
+    return result
+  }
+
   private func paintFootage(_ c: Clip, picture p: Picture, frame: Int, in g: CGContext, decorations: Bool = true) {
     g.saveGState()
     defer { g.restoreGState() }
     let (filters, stable) = sampledFilters(c, at: frame)
-    let im = filteredImage(p.image, clipID: c.id, filters: filters, cacheable: decorations && p.still && stable)
+    let im = !p.still && !filters.isEmpty
+      ? filteredVideo(p.image, clip: c, filters: filters)
+      : filteredImage(p.image, clipID: c.id, filters: filters, cacheable: decorations && p.still && stable)
     let src = CGRect(x: 0, y: 0, width: im.width, height: im.height)
     let oriented = src.applying(p.transform)
     let layout = VisualGeometry(clip: c, canvas: size, aspect: oriented.width / oriented.height)

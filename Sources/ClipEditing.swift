@@ -163,3 +163,67 @@ extension Clip {
     }
   }
 }
+
+extension Clip {
+  /// Trim against the old timeline coordinates, before any adjacent clips move.
+  mutating func setTailLength(_ frames: Int, from original: Clip, timedSource: Bool) {
+    length = frames
+    if frames < original.length { trimTravel(from: original, to: start..<end) }
+    if timedSource { trimSource(from: original) }
+  }
+}
+
+extension Project {
+  func settingDuration(_ frames: Int, for ids: Set<UUID>, joining layout: TimelineLayout?) throws -> Project {
+    guard (1...maxFrames).contains(frames) else {
+      throw EditError.message(L("片段时长超出工程范围。"))
+    }
+    var starts = [UUID: Int]()
+    if let layout {
+      for lane in layout.lanes {
+        var previousEnd: Int?
+        var nextStart = 0
+        for clip in lane.track.clips {
+          guard ids.contains(clip.id) else { previousEnd = nil; continue }
+          let start = previousEnd == clip.start ? nextStart : clip.start
+          starts[clip.id] = start
+          nextStart = start + frames
+          previousEnd = clip.end
+        }
+      }
+    }
+    var next = self
+    let media = mediaByID
+    for i in clips.indices where ids.contains(clips[i].id) {
+      let clip = clips[i]
+      let start = starts[clip.id] ?? clip.start
+      guard start <= maxFrames - frames else {
+        throw EditError.message(L("片段时长超出工程范围。"))
+      }
+      var edited = clip
+      if frames != clip.length {
+        let asset = clip.asset.flatMap { media[$0] }
+        let timed = clip.kind.isMedia && asset?.isStill != true
+        if timed {
+          var repositioned = clip
+          repositioned.start = start
+          guard frames <= repositioned.maximumLength(assetFrames: asset?.frames ?? maxFrames) else {
+            throw EditError.message(L("部分素材剩余时长不足，未更改任何片段。请缩短时长或为音频开启循环。"))
+          }
+        }
+        edited.setTailLength(frames, from: clip, timedSource: timed)
+      }
+      edited.start = start
+      next.clips[i] = edited
+    }
+    // Preserve a linked visualization when its source will have exactly the requested span.
+    if next.clips.contains(where: { $0.audioVisualization?.followsSource == true && ids.contains($0.id) }) {
+      var synced = next
+      synced.syncAudioVisualizations()
+      for i in clips.indices where ids.contains(clips[i].id) && synced.clips[i] != next.clips[i] {
+        next.clips[i].audioVisualization?.followsSource = false
+      }
+    }
+    return next
+  }
+}

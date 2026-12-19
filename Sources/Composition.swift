@@ -645,7 +645,7 @@ private func insertLoopedAudio(
 
 func buildMediaGraph(
   _ p: Project, includeVideo: Bool = true, includeAudio: Bool = true,
-  videoIDs: Set<UUID>? = nil, cancelled: () -> Bool
+  videoIDs: Set<UUID>? = nil, clockCuts: [Int] = [], cancelled: () -> Bool
 ) throws -> MediaGraph {
   guard p.duration > 0 else { throw EditError.message(L("时间线上还没有片段。")) }
   let a = AVMutableComposition()
@@ -658,8 +658,14 @@ func buildMediaGraph(
       let clk = a.addMutableTrack(
         withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
     else { throw EditError.message(L("无法建立预览轨道。")) }
-    try clk.insertTimeRange(track.timeRange, of: track, at: .zero)
-    clk.scaleTimeRange(track.timeRange, toDuration: time(p.duration))
+    // A single stretched clock can leave an entire random-access sample
+    // window without a timestamp. Give each requested window a fresh clock.
+    let boundaries = Set(clockCuts + [0, p.duration]).sorted()
+    for (start, end) in zip(boundaries, boundaries.dropFirst()) {
+      try clk.insertTimeRange(track.timeRange, of: track, at: time(start))
+      let range = CMTimeRange(start: time(start), duration: track.timeRange.duration)
+      clk.scaleTimeRange(range, toDuration: time(end - start))
+    }
     clock = clk.trackID
   }
   let visibleVideo = includeVideo ? p.videoVisibility : [:]

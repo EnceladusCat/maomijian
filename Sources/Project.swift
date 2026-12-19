@@ -1398,11 +1398,23 @@ enum SRT {
   static func write(_ clips: [Clip]) -> String {
     func stamp(_ f: Int) -> String {
       let v = Int((Double(f) * 1000 / 30).rounded())
-      return String(
-        format: "%02d:%02d:%02d,%03d", v / 3_600_000, v / 60000 % 60, v / 1000 % 60, v % 1000)
+      // Time codes in a valid project always fit HH:MM:SS,mmm.
+      // Avoid constructing a Foundation formatter twice per caption.
+      guard (0..<360_000_000).contains(v) else {
+        return String(format: "%02d:%02d:%02d,%03d", v / 3_600_000, v / 60000 % 60, v / 1000 % 60, v % 1000)
+      }
+      func digit(_ n: Int) -> UInt8 { UInt8(n % 10) + 48 }
+      let hours = v / 3_600_000, minutes = v / 60_000 % 60, seconds = v / 1000 % 60
+      return String(decoding: [
+        digit(hours / 10), digit(hours), 58, digit(minutes / 10), digit(minutes), 58,
+        digit(seconds / 10), digit(seconds), 44, digit(v / 100), digit(v / 10), digit(v),
+      ], as: UTF8.self)
     }
-    return clips.filter { $0.kind == .caption }.sorted { $0.start < $1.start }.enumerated().map {
-      i, c in "\(i+1)\n\(stamp(c.start)) --> \(stamp(c.end))\n\(c.captionText)\n"
+    let indices = clips.indices.filter { clips[$0].kind == .caption }
+      .sorted { clips[$0].start < clips[$1].start }
+    return indices.enumerated().map { i, index in
+      let c = clips[index]
+      return "\(i+1)\n\(stamp(c.start)) --> \(stamp(c.end))\n\(c.captionText)\n"
     }.joined(separator: "\n")
   }
 }

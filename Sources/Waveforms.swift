@@ -21,6 +21,7 @@ final class AudioWaveform: Equatable {
     let rate = Double(peaks.count) / Double(frames)
     let first = bound(Int(floor(start * rate)), 0, peaks.count - 1)
     let last = bound(Int(ceil(end * rate)), first + 1, peaks.count)
+    if last == first + 1 { return Double(peaks[first]) / 255 }
     return Double(peaks[first..<last].max() ?? 0) / 255
   }
 

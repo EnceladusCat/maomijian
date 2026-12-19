@@ -689,24 +689,35 @@ final class Editor: ObservableObject {
           return
         }
         if self.status == L("预览定位中断，请重试") { self.status = L("就绪") }
-        let temporaryReadback = self.previewComposition?.usesReadbackPreview == false
-          && self.readbackPreview.frame != nil
         if self.playWhenReady {
-          self.playWhenReady = false
-          self.scrubPreview.clear()
-          if temporaryReadback { self.readbackPreview.clear() }
-          self.player.play()
-        } else if self.scrubPreview.frame != nil || temporaryReadback {
+          self.startPreviewPlayback()
+        } else if self.scrubPreview.frame != nil ||
+          (self.previewComposition?.usesReadbackPreview == false && self.readbackPreview.frame != nil) {
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / Double(fps)) {
             guard self.exactSeek == nil, self.scrubSession == nil, self.player.currentItem === item,
-              self.positionIs(target) else { return }
-            self.scrubPreview.clear()
-            if temporaryReadback { self.readbackPreview.clear() }
+              !self.transport.playing, self.positionIs(target) else { return }
+            self.clearTemporaryPreview()
           }
         }
       }
     }
   }
+
+  private func clearTemporaryPreview() {
+    scrubPreview.clear()
+    // Invalidate queued images too. Below 0.25x this is the playback surface
+    // itself, so only discard it for compositions presented by AVPlayer.
+    if previewComposition?.usesReadbackPreview == false { readbackPreview.clear() }
+  }
+
+  private func startPreviewPlayback() {
+    // Both immediate play and play-after-seek must retire the paused image
+    // before the clock advances beyond the deferred cleanup's target.
+    playWhenReady = false
+    clearTemporaryPreview()
+    player.play()
+  }
+
   func play() {
     captionVoiceover.audition.stop()
     cancelBackgroundColorPick()
@@ -727,7 +738,7 @@ final class Editor: ObservableObject {
       }
     }
     transport.playing = true
-    if busy || exactSeek != nil { playWhenReady = true } else { player.play() }
+    if busy || exactSeek != nil { playWhenReady = true } else { startPreviewPlayback() }
   }
   func change(keepingCanvasFrame: Bool = false, _ body: (inout Project) -> Void) {
     var next = p
@@ -801,10 +812,12 @@ final class Editor: ObservableObject {
     install(next)
   }
   func rebuild(keepingCanvasFrame: Bool = false) {
+    // pause() requests a still from the outgoing composition. That request
+    // can finish after the new player item has already started presenting.
+    stopTransport(keepScrubImage: false)
     readbackPreview.clear()
     scrubSources.removeAll(keepingCapacity: true)
     if !keepingCanvasFrame { liveCanvas.clear() }
-    pause()
     exactSeek = nil
     pending?.cancel()
     buildTicket?.cancel()
@@ -1423,6 +1436,13 @@ final class Editor: ObservableObject {
     }
     seek(first.lowerBound)
   }
+  func adjustDuration(_ ids: Set<UUID>, frames: Int, keepAdjacent: Bool) {
+    guard ids.count > 1, ids == Set(selectedIDs) else { return }
+    do {
+      let next = try p.settingDuration(frames, for: ids, joining: keepAdjacent ? timelineLayout : nil)
+      change { $0 = next }
+    } catch { self.error = error.localizedDescription }
+  }
   func adjustMedia(_ ids: Set<UUID>, rate: Double? = nil, pitch: Double? = nil) {
     var next = p
     do {
@@ -1668,9 +1688,7 @@ final class Editor: ObservableObject {
         if shift > 0 { v.trimTravel(from: c, to: v.start..<v.end) }
         if timedSource { v.trimSource(from: c) }
       } else if edge > 0 {
-        v.length = c.length + shift
-        if shift < 0 { v.trimTravel(from: c, to: v.start..<v.end) }
-        if timedSource { v.trimSource(from: c) }
+        v.setTailLength(c.length + shift, from: c, timedSource: timedSource)
       } else {
         v.start = c.start + shift
       }
@@ -2152,6 +2170,9 @@ final class Editor: ObservableObject {
             if let row = rows[project.clips[index].id] {
               project.clips[index].text = row.text
               project.clips[index].captionTranslation = row.captionTranslation
+              if let speech = row.alignedCaptionSpeech, speech.valid {
+                project.clips[index].captionSpeech = speech
+              }
             }
           }
         }
@@ -2279,7 +2300,7 @@ final class Editor: ObservableObject {
     }
   }
   private func reset(_ next: Project, _ file: URL?, saved: Project? = nil, frame: Int = 0) {
-    automaticCaptions.cancel()
+    automaticCaptions.reset()
     captionVoiceover.reset()
     vocalSplitJob?.cancel()
     vocalSplitJob = nil

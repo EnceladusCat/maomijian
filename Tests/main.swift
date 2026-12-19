@@ -66,6 +66,53 @@ do {
 }
 
 do {
+  let size = CGSize(width: 1000, height: 800)
+  var region = RecordingRegion(size: size)
+  let initial = region.rect
+  for _ in 0..<100 {
+    for delta: CGFloat in [0.5, -0.5, 0.25, -0.25] {
+      region.begin(at: CGPoint(x: 500.5, y: 400.25))
+      region.update(to: CGPoint(x: 500.5 + delta, y: 400.25 - delta))
+      region.end()
+      precondition(region.rect.size == initial.size)
+    }
+    precondition(region.rect == initial)
+  }
+  for x in -1...1 {
+    for y in -1...1 where x != 0 || y != 0 {
+      for inset: CGFloat in [-10, -3.5, 0, 8, 10] {
+        let press = CGPoint(x: initial.midX + CGFloat(x) * (initial.width / 2 - inset),
+                            y: initial.midY + CGFloat(y) * (initial.height / 2 - inset))
+        region.begin(at: press)
+        region.update(to: press)
+        precondition(region.rect == initial)
+        region.update(to: CGPoint(x: press.x + 1, y: press.y - 2))
+        precondition(region.rect.minX == initial.minX + (x < 0 ? 1 : 0))
+        precondition(region.rect.maxX == initial.maxX + (x > 0 ? 1 : 0))
+        precondition(region.rect.minY == initial.minY - (y < 0 ? 2 : 0))
+        precondition(region.rect.maxY == initial.maxY - (y > 0 ? 2 : 0))
+        for travel: CGFloat in [-2000, 2000] {
+          region.update(to: CGPoint(x: press.x + CGFloat(x) * travel, y: press.y + CGFloat(y) * travel))
+          precondition(CGRect(origin: .zero, size: size).contains(region.rect))
+          precondition(region.rect.width >= 64 && region.rect.height >= 64)
+          if x != 0 { precondition(region.rect.width == (travel < 0 ? 64 : 850)) }
+          if y != 0 { precondition(region.rect.height == (travel < 0 ? 64 : 680)) }
+        }
+        region.update(to: press)
+        region.end()
+        region.update(to: .zero)
+        precondition(region.rect == initial)
+      }
+    }
+  }
+  region.begin(at: CGPoint(x: 960.5, y: 750.5))
+  region.update(to: CGPoint(x: 660.5, y: 550.5))
+  region.end()
+  precondition(region.rect == CGRect(x: 661, y: 551, width: 300, height: 200))
+  print("Passed fractional recording drags, grip offsets, fixed opposite edges and reverse selection.")
+}
+
+do {
   let editor = Editor()
   let current = AVPlayerItem(asset: AVMutableComposition())
   let stale = AVPlayerItem(asset: AVMutableComposition())
@@ -3976,4 +4023,326 @@ do {
     }
   }
   print("Passed visible picture-in-picture transitions with independent front and back video tracks.")
+}
+
+do {
+  var p = Project()
+  let video = Clip(kind: .video, start: 0, length: 448)
+  let caption = Clip(kind: .caption, start: 16_367, length: 49)
+  p.clips = [caption, video]
+  let options = ExportOptions(settings: .init(), project: p)
+  defer { options.cancelSample() }
+  precondition(options.preliminaryBytes == nil && options.project == p)
+  let coverage = options.coverage
+  precondition(coverage.duration == 16_416 && coverage.longestGap == 448..<16_367)
+  let samples = coverage.contentSamples(ExportSettings())
+  precondition(samples.contains { $0.contains(0) || $0.contains(120) })
+  precondition(samples.contains { $0.overlaps(caption.start..<caption.end) })
+  precondition(samples.allSatisfy { !$0.overlaps(448..<16_367) })
+  p.clips = [video]
+  let single = ExportOptions(settings: .init(), project: p)
+  defer { single.cancelSample() }
+  precondition(single.preliminaryBytes != nil)
+  precondition(single.coverage.contentSamples(.init()) == ExportSettings().sampleRanges(frames: 448))
+  p.clips = [Clip(kind: .audio, start: 0, length: 1200)]
+  precondition(ExportCoverage(p).contentSamples(.init()).isEmpty)
+  p.clips += [Clip(kind: .video, start: 300, length: 90), Clip(kind: .text, start: 600, length: 120)]
+  let multiple = ExportCoverage(p)
+  precondition(multiple.emptyFrames == 990 && multiple.contentSamples(.init()) == [300..<390, 600..<720])
+  print("Passed sparse timeline size estimation, full timeline retention and audio-only backgrounds.")
+}
+
+do {
+  var p = Project()
+  let video = Clip(kind: .video, start: 0, length: 448)
+  let caption = Clip(kind: .caption, start: 16_367, length: 49)
+  p.clips = [video, caption]
+  let run = BlankRun(p, settings: .init())!
+  precondition(run.compact.clips.first == video && p.clips.last == caption)
+  precondition(run.compact.duration + run.skipped == p.duration && run.gap.lowerBound == video.end)
+  precondition(run.compact.clips.last!.start + run.skipped == caption.start)
+  precondition(run.skipped.isMultiple(of: 57) && run.skipped.isMultiple(of: 60))
+  precondition(BlankRun(p, settings: ExportSettings(quality: .screen)) == nil)
+  p.clips.append(Clip(kind: .audio, start: 0, length: 500))
+  precondition(BlankRun(p, settings: .init()) == nil)
+  p.clips = [video, Clip(kind: .video, start: caption.start, length: 240)]
+  precondition(BlankRun(p, settings: .init()) == nil)
+  p.clips = [video, Clip(kind: .caption, start: 700, length: 30)]
+  precondition(BlankRun(p, settings: .init()) == nil)
+  print("Passed blank export eligibility, timestamp restoration and audio safety.")
+}
+
+if let root = ProcessInfo.processInfo.environment["MAOMI_SPARSE_EXPORT_QA"] {
+  let folder = URL(fileURLWithPath: root, isDirectory: true)
+  var p = Project()
+  var title = Clip(kind: .caption, start: 48 * fps, length: fps)
+  title.text = "End"
+  p.clips = [title]
+  for codec in ExportCodec.allCases {
+    let settings = ExportSettings(short: 360, codec: codec)
+    let file = folder.appendingPathComponent("Sparse-\(codec.rawValue).mp4")
+    try ExportJob().run(p, to: file, settings: settings) { _ in }
+    let movie = AVURLAsset(url: file)
+    precondition(movie.duration == time(p.duration) && movie.tracks(withMediaType: .audio).isEmpty)
+    let track = movie.tracks(withMediaType: .video).first!
+    let cursor = track.makeSampleCursor(presentationTimeStamp: .zero)!
+    let origin = cursor.presentationTimeStamp
+    for frame in 0..<p.duration {
+      precondition(cursor.presentationTimeStamp - origin == time(frame))
+      if frame + 1 < p.duration { precondition(cursor.stepInPresentationOrder(byCount: 1) == 1) }
+    }
+    precondition(cursor.stepInPresentationOrder(byCount: 1) == 0)
+  }
+  print("Passed sparse HEVC and H.264 export duration, continuous timestamps and silent output.")
+}
+
+#if compiler(>=6.2) && canImport(Speech)
+if #available(macOS 26, *) {
+  let scratch = try MediaScratch.shared.make(.wav)
+  defer { withExtendedLifetime(scratch) {} }
+  let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                             channels: 1, interleaved: true)!
+  do {
+    let output = try AVAudioFile(forWriting: scratch.url, settings: format.settings,
+                                 commonFormat: .pcmFormatInt16, interleaved: true)
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000)!
+    buffer.frameLength = buffer.frameCapacity
+    let values = buffer.int16ChannelData![0]
+    for i in 0..<48_000 { values[i] = Int16((i / 16_000 + 1) * 1000) }
+    try output.write(from: buffer)
+  }
+  let media = Media(path: scratch.url.path, frames: 90, video: false, audio: true)
+  let original = Clip(kind: .audio, asset: media.id, start: 0, length: 60, offset: 30)
+  var p = Project()
+  p.assets = [media]
+  p.clips = [original]
+  func key(_ p: Project, language: CaptionLanguage = .english, terms: [String] = []) -> CaptionRecognitionKey? {
+    CaptionRecognitionKey(p, language: language, terms: terms)
+  }
+  let baseline = key(p)!
+  precondition(key(p, language: .mandarin) != baseline && key(p, terms: ["New"]) != baseline)
+  p.clips[0].visualScale = 1.1
+  precondition(key(p) == baseline && CaptionAudioReader.directClip(p) != nil)
+  for change: (inout Clip) -> Void in [
+    { $0.pitchSemitones = 1 }, { $0.volume = 0.4 }, { $0.audioFadeOutFrames = 5 },
+    { $0.sourceSpan = 45 }, { $0.denoiseAmount = 0.2 }, { $0.audioFadeInFrames = 2 },
+    { $0.audioLoop = AudioLoop(start: 30, span: 30) }, { $0.start = 1 },
+  ] {
+    var edited = p
+    change(&edited.clips[0])
+    precondition(key(edited) != baseline && CaptionAudioReader.directClip(edited) == nil)
+  }
+  func read(_ project: Project, window: Range<Int>, direct: Bool) throws -> [Int16] {
+    let reader = try CaptionAudioReader(project, window: window, format: format)
+    defer { reader.cancel() }
+    precondition(reader.direct == direct)
+    try reader.prime()
+    var samples = [Int16]()
+    while let chunk = try reader.next() {
+      precondition(chunk.bufferStartTime == CMTime(value: Int64(samples.count), timescale: 16_000))
+      let pcm = chunk.buffer
+      samples += UnsafeBufferPointer(start: pcm.int16ChannelData![0], count: Int(pcm.frameLength))
+    }
+    precondition(reader.finished)
+    return samples
+  }
+  let part = try read(p, window: 15..<45, direct: true)
+  precondition(part.count == 16_000 && part[100] == 2000 && part[15_900] == 3000)
+  p.clips[0].start = 30
+  p.clips[0].volume = 0.5
+  precondition(AutomaticCaptions.speechWindow(p, within: 0..<100) == 30..<90)
+  precondition(AutomaticCaptions.speechWindow(p, within: 0..<30) == nil)
+  precondition(AutomaticCaptions.speechWindow(p, within: 38..<76) == 38..<76)
+  let mix = try read(p, window: 0..<90, direct: false)
+  precondition(mix.count == 48_000 && mix[8000] == 0 && abs(Int(mix[24_000]) - 1000) < 3)
+  p.clips.append(Clip(kind: .audio, asset: media.id, start: 60, length: 30))
+  let overlap = try read(p, window: 30..<90, direct: false)
+  precondition(overlap.count == 32_000 && abs(Int(overlap[24_000]) - 2500) < 4)
+  print("Passed caption PCM direct offsets, timeline gaps, mixing, speech cache invalidation and effect routing.")
+}
+#endif
+
+do {
+  let partial = "科技巨头 Microsot 的大模型用 OpenAI 和 enthopic，卖蒜粒做平台。"
+  func corrected(_ text: String, overrides: [String] = []) -> String {
+    let source = RecognizedSpeech(start: 0, end: 5, text: text)
+    let rows = CaptionSegmentation.captions([source], offset: 0, duration: 150, language: "zh-CN", overrides: overrides)
+    precondition(rows.allSatisfy { $0.alignedCaptionSpeech?.valid == true })
+    return rows.map(\.text).joined().filter { !$0.isWhitespace }
+  }
+  let fixed = corrected(partial)
+  precondition(fixed.contains("Microsoft") && fixed.contains("Anthropic") && fixed.contains("卖算力"))
+  precondition(corrected(partial, overrides: ["Microsot"]).contains("Microsot"))
+  precondition(corrected("市场卖蒜粒，今天二十元。") == "市场卖蒜粒，今天二十元。")
+  precondition(corrected("OpenAI的大模型对比，GPT6.31和Cloud。").contains("GPT-6.31和Cloud"))
+  let text = ["上周Microsot说", "模型价格上涨3.99%", "第二天又下跌了。"]
+  let captions = text.enumerated().map { i, s -> Clip in
+    var c = Clip.annotation(.caption, at: i * 60)
+    c.length = 55
+    c.text = s
+    c.captionTranslation = "Line \(i)"
+    c.captionSpeech = .init(text: s, steps: [.init(frame: 0, prefix: 2), .init(frame: 32, prefix: s.utf16.count)])
+    return c
+  }
+  let script = "上周 Microsoft 说，模型价格上涨百分之三点九九。第二天又下跌了。"
+  let result = CaptionScript.proofread(captions, script: script)!
+  precondition(result.count == captions.count)
+  precondition(result.map(\.text).joined().filter { !$0.isWhitespace } == script.filter { !$0.isWhitespace })
+  precondition(result[1].text.contains("百分之三点九九"))
+  for (old, new) in zip(captions, result) {
+    precondition(old.id == new.id && old.start == new.start && old.length == new.length)
+    precondition(old.captionTranslation == new.captionTranslation && new.alignedCaptionSpeech?.valid == true)
+  }
+  precondition(CaptionScript.proofread(captions, script: "另一个视频的天气预报和背景介绍") == nil)
+  var overlap = captions
+  overlap[1].start = 20
+  precondition(CaptionScript.proofread(overlap, script: script) == nil)
+  print("Passed mixed Mandarin recognition, glossary precedence, script alignment, timing and mismatch guards.")
+}
+
+do {
+  // Check a partial final block and the row seams of the concurrent radial filter.
+  let w = 517, h = 515
+  let src = bitmap(w, h)!
+  let pixels = src.data!.assumingMemoryBound(to: UInt8.self)
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = y * src.bytesPerRow + x * 4
+      pixels[i] = UInt8(truncatingIfNeeded: x + y)
+      pixels[i + 1] = UInt8(truncatingIfNeeded: x)
+      pixels[i + 2] = UInt8(truncatingIfNeeded: x + 3 * y)
+      pixels[i + 3] = 255
+    }
+  }
+  let shifted = ChromaticRadial.shift(src.makeImage()!, amount: 1)
+  let data = shifted.dataProvider!.data!
+  let bytes = CFDataGetBytePtr(data)!
+  func sample(_ i: Int, _ length: Int, _ scale: Double) -> Int {
+    let center = Double(length - 1) / 2
+    return bound(Int((center + (Double(i) - center) / scale).rounded()), 0, length - 1)
+  }
+  for y in 0..<h {
+    let blueY = sample(y, h, 1 - 0.054)
+    let redY = sample(y, h, 1 + 0.078)
+    for x in [0, 1, 200, 258, 505, w - 1] {
+      let i = y * shifted.bytesPerRow + x * 4
+      precondition(bytes[i] == UInt8(truncatingIfNeeded: sample(x, w, 1 - 0.054) + blueY))
+      precondition(bytes[i + 1] == UInt8(truncatingIfNeeded: x))
+      precondition(bytes[i + 2] == UInt8(truncatingIfNeeded: sample(x, w, 1 + 0.078) + 3 * redY))
+      precondition(bytes[i + 3] == 255)
+    }
+  }
+  withExtendedLifetime(data) {}
+}
+print("Passed parallel radial filter, row boundaries and final partial block.")
+
+do {
+  var a = Clip.annotation(.caption, at: 107999)
+  a.length = 2
+  a.text = "hour"
+  var b = Clip.annotation(.caption, at: 107999)
+  b.length = 1
+  b.text = "same"
+  var c = Clip.annotation(.caption, at: 2591999)
+  c.length = 1
+  c.text = "end"
+  let expected = """
+    1
+    00:59:59,967 --> 01:00:00,033
+    hour
+
+    2
+    00:59:59,967 --> 01:00:00,000
+    same
+
+    3
+    23:59:59,967 --> 24:00:00,000
+    end
+
+    """
+  precondition(SRT.write([c, a, Clip.annotation(.text, at: 0), b]) == expected)
+}
+print("Passed stable SRT ordering, rounded time codes and 24-hour boundary.")
+
+do {
+  let image = Media(path: "/duration.png", frames: 30, video: true, audio: false, still: true)
+  let movie = Media(path: "/duration.mov", frames: 150, video: true, audio: true)
+  var project = Project()
+  project.assets = [image, movie]
+  let a = Clip(kind: .video, asset: image.id, start: 5, length: 30)
+  let b = Clip(kind: .video, asset: image.id, start: 35, length: 50)
+  let c = Clip(kind: .video, asset: image.id, start: 170, length: 20)
+  var video = Clip(kind: .video, asset: movie.id, start: 300, length: 80)
+  video.setSource(30, 110)
+  try video.retime(2)
+  var loop = Clip(kind: .audio, asset: movie.id, start: 0, length: 15)
+  loop.setAudioLoop(true)
+  let text = Clip.annotation(.text, at: 0)
+  project.clips = [b, a, c, video, text, loop]
+  let ids = Set([a.id, b.id, video.id, text.id, loop.id])
+  let fixed = try project.settingDuration(60, for: ids, joining: nil)
+  precondition(fixed.clips.map(\.start) == project.clips.map(\.start))
+  let together = try project.settingDuration(60, for: ids, joining: TimelineLayout(project))
+  precondition(together.clips.map(\.start) == [65, 5, 170, 300, 0, 0])
+  precondition(together.clips.map(\.length) == [60, 60, 20, 60, 60, 60])
+  precondition(together.clips[3].sourceIn == 30 && together.clips[3].sourceLength == 120)
+  precondition(together.clips[5].audioLoop == loop.audioLoop)
+  _ = try together.checked()
+  precondition((try? project.settingDuration(61, for: ids, joining: nil)) == nil)
+  precondition(project.clips[0] == b)
+}
+print("Passed mixed batch duration, adjacency, source bounds, playback rate and loop retention.")
+
+do {
+  let painter = FramePainter(Project(), size)
+  func rendered(_ image: CGImage, at frame: Int) -> [UInt8] {
+    let g = bitmap(240, 160)!
+    painter.paint(g, frame: frame, active: [filteredImage]) { _ in Picture(image: image) }
+    return Array(UnsafeBufferPointer(
+      start: g.data!.assumingMemoryBound(to: UInt8.self), count: g.bytesPerRow * g.height))
+  }
+  let changed = bitmap(grid.width, grid.height)!
+  changed.draw(grid, in: CGRect(x: 0, y: 0, width: grid.width, height: grid.height))
+  changed.setFillColor(ink("#FF5555"))
+  changed.fill(CGRect(x: 115, y: 75, width: 10, height: 10))
+  precondition(rendered(grid, at: 20) == softEdge)
+  precondition(rendered(grid, at: 21) == softEdge)
+  precondition(rendered(changed.makeImage()!, at: 22) != softEdge)
+  precondition(rendered(grid, at: 20) == softEdge)
+  precondition(rendered(grid, at: 5) == halfBlur)
+}
+print("Passed video filter reuse with changing input pixels, repeated frames and animated filter intensity.")
+
+if let input = ProcessInfo.processInfo.environment["MAOMI_NATIVE_MIX_QA"] {
+  // A 44.1 or 48 kHz AAC source with at least three seconds of non-silent audio.
+  let media = try inspect(URL(fileURLWithPath: input))
+  let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  var p = Project()
+  p.assets = [media]
+  var voice = Clip(kind: .audio, asset: media.id, start: 0, length: 3 * fps)
+  voice.audioFadeOutFrames = fps / 2
+  p.clips = [voice, Clip(kind: .text, start: 0, length: 4 * fps)]
+  var baseline: Data?
+  for i in 0..<4 {
+    let url = folder.appendingPathComponent("mix-\(i).m4a")
+    try ExportJob().runAudio(p, to: url) { _ in }
+    let file = try AVAudioFile(forReading: url)
+    let format = file.processingFormat
+    precondition(format.sampleRate == 48_000 && format.channelCount == 2)
+    let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 192_000)!
+    try file.read(into: samples)
+    precondition(samples.frameLength == 192_000)
+    let left = UnsafeBufferPointer(start: samples.floatChannelData![0], count: 192_000)
+    precondition(left.prefix(120_000).contains { abs($0) > 0.001 })
+    precondition(left.suffix(36_000).allSatisfy { abs($0) < 0.0001 })
+    var pcm = Data()
+    for channel in 0..<2 {
+      pcm.append(Data(bytes: samples.floatChannelData![channel], count: 192_000 * MemoryLayout<Float>.size))
+    }
+    if let baseline { precondition(pcm == baseline) }
+    baseline = pcm
+  }
+  print("Passed AAC native mix, repeat decoded PCM, 48 kHz stereo output and padded silence.")
 }

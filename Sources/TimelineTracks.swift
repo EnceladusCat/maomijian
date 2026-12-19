@@ -137,9 +137,13 @@ extension Project {
 
   private func packedLanes(for kind: Kind) -> [[Clip]] {
     var lanes = [[Clip]()]
-    let items = clips.filter { kind == .text ? $0.kind.isArt && $0.kind != .caption : $0.kind == kind }
-      .sorted { $0.start < $1.start }
-    for clip in items {
+    // Sort compact indices, then copy each clip only into its final lane.
+    let items = clips.indices.filter { i in
+      let item = clips[i].kind
+      return kind == .text ? item.isArt && item != .caption : item == kind
+    }.sorted { clips[$0].start < clips[$1].start }
+    for i in items {
+      let clip = clips[i]
       if let index = lanes.firstIndex(where: { ($0.last?.end ?? 0) <= clip.start }) {
         lanes[index].append(clip)
       } else {

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Dispatch
 
 enum ChromaticRadial {
   // Resample red and blue in opposite radial directions. The green channel and
@@ -30,11 +31,12 @@ enum ChromaticRadial {
       if a == alpha { return input[index] }
       return a == 0 ? 0 : UInt8(min(Int(alpha), Int(input[index]) * Int(alpha) / Int(a)))
     }
-    for row in 0..<height {
-      let r = src + redRows[row] * source.bytesPerRow
-      let b = src + blueRows[row] * source.bytesPerRow
-      let line = src + row * source.bytesPerRow
-      let out = dst + row * target.bytesPerRow
+    let inputStride = source.bytesPerRow, outputStride = target.bytesPerRow
+    func render(_ row: Int) {
+      let r = src + redRows[row] * inputStride
+      let b = src + blueRows[row] * inputStride
+      let line = src + row * inputStride
+      let out = dst + row * outputStride
       for x in 0..<width {
         let px = x * 4
         let alpha = line[px + 3]
@@ -44,6 +46,17 @@ enum ChromaticRadial {
         out[px + 3] = alpha
       }
     }
+    // Each worker reads the original channels and owns whole destination rows.
+    // Finish all writes before Core Graphics snapshots the bitmap.
+    if width * height >= 256 * 1024 {
+      let rows = 32
+      DispatchQueue.concurrentPerform(iterations: (height + rows - 1) / rows) { block in
+        for row in block * rows..<min(height, (block + 1) * rows) { render(row) }
+      }
+    } else {
+      for row in 0..<height { render(row) }
+    }
+    withExtendedLifetime(source) {}
     return target.makeImage() ?? image
   }
 }

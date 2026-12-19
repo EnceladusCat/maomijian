@@ -14,6 +14,10 @@ struct CaptionReview: View {
   @State private var feedback = ""
   @State private var replacingFile = false
   @State private var readingFile = false
+  @State private var script = ""
+  @State private var enteringScript = false
+  @State private var scriptError = ""
+  @State private var beforeProof: [Clip]?
   let seek: (Int) -> Void
   let cancel: () -> Void
   let loadSRT: (@escaping (Result<[Clip], Error>?) -> Void) -> Void
@@ -77,6 +81,7 @@ struct CaptionReview: View {
       readingFile = false
       switch result {
       case .success(let captions):
+        beforeProof = nil
         lines = captions.sorted { $0.start < $1.start }
         replacingFile = true
         searchTranslation = false
@@ -91,7 +96,52 @@ struct CaptionReview: View {
     }
   }
 
+  private func proofread() {
+    let source = lines, draft = script
+    correcting = true
+    Task {
+      let result = await Task.detached(priority: .userInitiated) {
+        CaptionScript.proofread(source, script: draft)
+      }.value
+      correcting = false
+      guard let result else {
+        scriptError = L("未能对齐。请检查是否粘贴了对应的完整口播，或存在重叠字幕。")
+        return
+      }
+      beforeProof = source
+      lines = result
+      find = ""
+      searchTranslation = false
+      enteringScript = false
+      let count = zip(result, source).filter { $0.text != $1.text }.count
+      feedback = L("已修改 \(count) 条字幕")
+    }
+  }
+
+  private var scriptEditor: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(L("按口播稿校对")).font(.headline)
+      Text(L("粘贴整篇口播正文，无需时间码。请略去标题和备注。校对只更新正文，保留时间码和已有译文。"))
+        .font(.callout).foregroundStyle(UI.muted).fixedSize(horizontal: false, vertical: true)
+      TextEditor(text: $script).font(.body).scrollContentBackground(.hidden)
+        .padding(10).background(UI.deep, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityLabel(L("口播稿"))
+      if !scriptError.isEmpty { Text(scriptError).foregroundStyle(UI.coral).font(.caption) }
+      HStack {
+        if correcting { ProgressView().controlSize(.small) }
+        Spacer()
+        Button(L("返回")) { enteringScript = false }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
+        Button(L("预览校对"), action: proofread).buttonStyle(PrimaryButton(tint: UI.mint))
+          .disabled(script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+    }.padding(16).frame(width: 680, height: 476).background(UI.panel).disabled(correcting)
+  }
+
   var body: some View {
+    if enteringScript { scriptEditor } else { review }
+  }
+
+  private var review: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
         if bilingual || searchTranslation {
@@ -107,6 +157,13 @@ struct CaptionReview: View {
       }
       HStack {
         Text(L("\(matches.count) / \(lines.count) 条字幕")).foregroundStyle(UI.muted)
+        if let beforeProof {
+          Button(L("撤回校对")) {
+            lines = beforeProof
+            self.beforeProof = nil
+            feedback = ""
+          }.buttonStyle(.borderless)
+        }
         Spacer()
         if !feedback.isEmpty { Text(feedback).foregroundStyle(UI.accent) }
       }.font(.caption)
@@ -118,6 +175,9 @@ struct CaptionReview: View {
               .buttonStyle(.borderless).font(.system(.body, design: .monospaced))
               .foregroundStyle(UI.accent).help(L("跳到这条字幕"))
             VStack(alignment: .leading, spacing: 4) {
+              if let beforeProof, beforeProof[index].text != lines[index].text {
+                Text(beforeProof[index].text).font(.caption).foregroundStyle(UI.muted)
+              }
               TextField(L("字幕文本"), text: $lines[index].text, axis: .vertical)
                 .lineLimit(1...4)
               if bilingual {
@@ -134,6 +194,10 @@ struct CaptionReview: View {
         Button(action: replaceFromSRT) {
           Label(L("替换 SRT…"), systemImage: "doc.badge.arrow.up")
         }.buttonStyle(QuietButton()).disabled(readingFile)
+        Button(L("按稿校对…")) {
+          scriptError = ""
+          enteringScript = true
+        }.buttonStyle(QuietButton()).disabled(readingFile || lines.isEmpty)
         if bilingual {
           Menu {
             Button(L("简体中文")) { refineTranslations(traditional: false) }

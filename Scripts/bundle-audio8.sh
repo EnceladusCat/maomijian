@@ -47,7 +47,7 @@ download "$github/voices.py" runtime/arktts_runtime/voices.py cba523c59f354ed480
 headers="https://cdn.jsdelivr.net/gh/microsoft/onnxruntime@v1.23.1/include/onnxruntime/core/session"
 download "$headers/onnxruntime_c_api.h" onnxruntime_c_api.h 71125e66180a991d65c9bdbad4aa20daaa1f7a48c7a5c0fa5f18f250ac839a02
 download "$headers/onnxruntime_ep_c_api.h" onnxruntime_ep_c_api.h b92778f50c36ecdf53d0344e0129a78b306afed653f81bba8a9597e3e6e9546f
-xcrun clang -O3 -dynamiclib -target arm64-apple-macos14.0 -I "$work" -framework Accelerate \
+xcrun clang -O3 -dynamiclib -install_name @rpath/audio8_conv.dylib -target arm64-apple-macos14.0 -I "$work" -framework Accelerate \
   "$source_dir/Scripts/audio8-conv.c" -o runtime/audio8_conv.dylib
 codesign --force --sign - runtime/audio8_conv.dylib
 

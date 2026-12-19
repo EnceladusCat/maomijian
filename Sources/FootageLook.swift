@@ -35,9 +35,9 @@ enum FootageLook {
   private static let blurRadius = 0.016
   private static let stretch = 0.025
 
-  static func image(_ image: CGImage, look: FootageFilter, amount: Double) -> CGImage {
+  static func image(_ image: CGImage, look: FootageFilter, amount: Double, exportVideo: Bool = false) -> CGImage {
     guard amount > 0, look == .neon || look == .vhs || look == .edgeBlur else { return image }
-    if look == .edgeBlur { return edgeBlur(image, amount: amount) }
+    if look == .edgeBlur { return edgeBlur(image, amount: amount, exportVideo: exportVideo) }
     let source = CIImage(cgImage: image)
     let result: CIImage
     if look == .neon {
@@ -89,12 +89,17 @@ enum FootageLook {
     let output = result.applyingFilter(
       "CISourceAtopCompositing",
       parameters: [kCIInputBackgroundImageKey: matte])
+    // Finish GPU work on the compositor worker in the canvas pixel order.
+    // Avoid a deferred RGBA conversion during the subsequent Quartz draw.
+    if exportVideo, let result = context.createCGImage(
+      output, from: source.extent, format: .BGRA8, colorSpace: rgb, deferred: false
+    ) { return result }
     return context.createCGImage(output, from: source.extent)
       ?? cpu.createCGImage(output, from: source.extent)
       ?? softwareColor(image, look: look, amount: amount)
   }
 
-  private static func edgeBlur(_ image: CGImage, amount: Double) -> CGImage {
+  private static func edgeBlur(_ image: CGImage, amount: Double, exportVideo: Bool) -> CGImage {
     let source = CIImage(cgImage: image)
     let rect = source.extent
     let radius = min(rect.width, rect.height) * blurRadius * amount
@@ -109,8 +114,13 @@ enum FootageLook {
     }, arguments: [
       source, blurred(radius * 0.34), blurred(radius), CIVector(x: rect.width, y: rect.height),
       CIVector(x: clearRadius, y: edgeRadius), displacement,
-    ]), let output = defocusContext.createCGImage(blended, from: rect, format: .RGBA8, colorSpace: rgb) {
-      return output
+    ]) {
+      if exportVideo, let output = defocusContext.createCGImage(
+        blended, from: rect, format: .BGRA8, colorSpace: rgb, deferred: false
+      ) { return output }
+      if let output = defocusContext.createCGImage(blended, from: rect, format: .RGBA8, colorSpace: rgb) {
+        return output
+      }
     }
     return softwareEdgeBlur(image, amount: amount)
   }

@@ -80,6 +80,80 @@ struct ExportSettings: Equatable {
   }
 }
 
+/// Split substantial stretches of plain canvas from the visual content.
+/// This is only a sampling plan. It never removes clips or changes export time.
+struct ExportCoverage {
+  let duration: Int
+  let gaps: [Range<Int>]
+  let emptyFrames: Int
+  var longestGap: Range<Int>? { gaps.max { $0.count < $1.count } }
+
+  init(_ project: Project) {
+    duration = project.duration
+    var end = 0
+    var spaces = [Range<Int>]()
+    for clip in project.clips.filter({ $0.kind != .audio }).sorted(by: { $0.start < $1.start }) {
+      if clip.start - end >= 5 * fps { spaces.append(end..<clip.start) }
+      end = max(end, clip.end)
+    }
+    if duration - end >= 5 * fps { spaces.append(end..<duration) }
+    gaps = spaces
+    emptyFrames = spaces.reduce(0) { $0 + $1.count }
+  }
+
+  /// Pick windows on a compacted time axis, then map them back to the original
+  /// frame numbers. Keep the number of seeks bounded on very fragmented edits.
+  func contentSamples(_ settings: ExportSettings) -> [Range<Int>] {
+    let count = duration - emptyFrames
+    guard count > 0 else { return [] }
+    let windows = settings.sampleRanges(frames: count)
+    var samples = [Range<Int>]()
+    var start = 0, skipped = 0
+    for gap in gaps + [duration..<duration] {
+      for window in windows {
+        let lower = max(start, window.lowerBound + skipped)
+        let upper = min(gap.lowerBound, window.upperBound + skipped)
+        if lower < upper { samples.append(lower..<upper) }
+      }
+      skipped += gap.count
+      start = gap.upperBound
+    }
+    if samples.count <= 10 { return samples }
+    return (0..<10).map { samples[(2 * $0 + 1) * samples.count / 20] }
+  }
+}
+
+/// Keep the original audio timeline. Only compact a wholly empty interval
+/// in a private video render, leaving several closed GOPs of real canvas.
+struct BlankRun {
+  let gap: Range<Int>
+  let skipped: Int
+  let compact: Project
+
+  init?(_ project: Project, settings: ExportSettings) {
+    guard !settings.screenCompression, let gap = ExportCoverage(project).longestGap,
+      gap.upperBound < project.duration,
+      !project.clips.contains(where: {
+        $0.kind == .audio && ($0.start..<$0.end).overlaps(gap)
+          || $0.start >= gap.upperBound && $0.kind != .caption
+      })
+    else { return nil }
+    // Closed two-second GOPs on Apple encoders commonly contain 57 or
+    // 60 frames. Save multiples of both, then verify the actual sync points.
+    let block = 1140
+    let skipped = (gap.count - 4 * settings.keyframeInterval) / block * block
+    guard skipped > 0, skipped >= project.duration / 3 else { return nil }
+    var compact = project
+    for i in compact.clips.indices where compact.clips[i].start >= gap.upperBound {
+      compact.clips[i].start -= skipped
+    }
+    guard compact.duration + skipped == project.duration else { return nil }
+    self.compact = compact
+    self.skipped = skipped
+    self.gap = gap.lowerBound..<(gap.upperBound - skipped)
+  }
+}
+
 enum FrameExportSize: Int, CaseIterable {
   case hd = 1080, qhd = 1440, ultraHD = 2160
 
@@ -126,12 +200,90 @@ final class ExportJob {
     let staged = try MediaScratch.shared.make(.video, beside: url.deletingLastPathComponent())
     defer { withExtendedLifetime(staged) {} }
 
-    let built = try buildComposition(p, short: settings.short, cancelled: { self.cancelled })
-    try encode(
-      built, to: staged.url, canvas: p.canvas, settings: settings,
-      frames: 0..<p.duration, progress: progress)
+    var accelerated = false
+    if let run = BlankRun(p, settings: settings) {
+      do {
+        let result = try MediaScratch.shared.make(.video, beside: url.deletingLastPathComponent())
+        defer { withExtendedLifetime(result) {} }
+        try encodeBlankRun(run, original: p, settings: settings, to: result.url, progress: progress)
+        try check()
+        try FileManager.default.moveItem(at: result.url, to: staged.url)
+        accelerated = true
+      } catch {
+        // Unsupported encoders and containers must still export normally.
+        try check()
+      }
+    }
+    if !accelerated {
+      let built = try buildComposition(p, short: settings.short, cancelled: { self.cancelled })
+      try encode(
+        built, to: staged.url, canvas: p.canvas, settings: settings,
+        frames: 0..<p.duration, progress: progress)
+    }
     try finish { try Self.commit(staged.url, url) }
     progress(1)
+  }
+
+  private enum BlankRunError: Error { case unsupported }
+
+  private func encodeBlankRun(
+    _ run: BlankRun, original: Project, settings: ExportSettings, to url: URL,
+    progress: @escaping (Double) -> Void
+  ) throws {
+    let failure = BlankRunError.unsupported
+    let temporary = try MediaScratch.shared.make(.video)
+    defer { withExtendedLifetime(temporary) {} }
+    let graph = try buildMediaGraph(run.compact, includeAudio: false, cancelled: { self.cancelled })
+    let built = try buildComposition(run.compact, short: settings.short, reusing: graph, cancelled: { self.cancelled })
+    try encode(built, to: temporary.url, canvas: original.canvas, settings: settings,
+               frames: 0..<run.compact.duration, closedGOP: true) { progress(0.85 * $0) }
+    try check()
+    let movie = AVURLAsset(url: temporary.url)
+    // A sample cursor uses media time. The reader applies MP4 edit lists,
+    // including the initial decode lead-in used by some H.264 encoders.
+    guard let source = movie.tracks(withMediaType: .video).first,
+      let origin = source.makeSampleCursor(presentationTimeStamp: .zero)?.presentationTimeStamp,
+      let cursor = source.makeSampleCursor(presentationTimeStamp: origin + time(run.gap.lowerBound))
+    else { throw failure }
+    var sync = [Int]()
+    // Avoid the first and last frame of the blank interval. Never splice
+    // across an open prediction chain or change the output frame cadence.
+    while cursor.presentationTimeStamp - origin < time(run.gap.upperBound - 1) {
+      let pts = cursor.presentationTimeStamp - origin
+      if cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue,
+        let frame = playbackFrame(pts), frame > run.gap.lowerBound, time(frame) == pts {
+        sync.append(frame)
+        if sync.count == 2 { break }
+      }
+      if cursor.stepInDecodeOrder(byCount: 1) != 1 { break }
+    }
+    guard sync.count == 2, sync[1] > sync[0], run.skipped.isMultiple(of: sync[1] - sync[0]) else { throw failure }
+    guard let descriptions = source.formatDescriptions as? [CMFormatDescription],
+      let description = descriptions.first else { throw failure }
+    let pictureReader = try AVAssetReader(asset: movie)
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    writer.shouldOptimizeForNetworkUse = true
+    let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil,
+                                   sourceFormatHint: description)
+    let output = AVAssetReaderTrackOutput(track: source, outputSettings: nil)
+    guard pictureReader.canAdd(output), writer.canAdd(input) else { throw failure }
+    pictureReader.add(output)
+    writer.add(input)
+    var video = ExportStream(input: input, output: output)
+    video.blank = BlankPackets(range: sync[0]..<sync[1], skipped: run.skipped)
+
+    // Mix AAC once, directly from original timeline samples. Rewrapping an
+    // intermediate AAC track can round priming and end trim to movie ticks.
+    let sound = try buildMediaGraph(original, includeVideo: false, cancelled: { self.cancelled })
+    let hasAudio = !sound.asset.tracks(withMediaType: .audio).isEmpty
+    let reader = try hasAudio ? AVAssetReader(asset: sound.asset) : pictureReader
+    sound.retainAudio(on: reader)
+    let audio = try audioStream(sound, reader: reader, writer: writer)
+    if hasAudio && !pictureReader.startReading() { throw failure }
+    defer { if pictureReader.status == .reading { pictureReader.cancelReading() } }
+    try write(reader, writer, range: CMTimeRange(start: .zero, duration: time(original.duration)),
+              video: video, audio: audio, progress: { progress(0.85 + 0.15 * $0) })
+    if pictureReader.status == .failed { throw failure }
   }
 
   func runAudio(_ p: Project, to url: URL, frames: Range<Int>? = nil, progress: (Double) -> Void) throws {
@@ -275,25 +427,52 @@ final class ExportJob {
     try check()
     let frames = project.duration
     guard frames > 0 else { return 0 }
-    let built = try buildComposition(project, short: settings.short, cancelled: { self.cancelled })
-    let ranges = settings.sampleRanges(frames: frames)
-    let staged = try MediaScratch.shared.make(.video)
-    defer { withExtendedLifetime(staged) {} }
-    if ranges.count == 1 {
-      try encode(built, to: staged.url, canvas: project.canvas, settings: settings, frames: ranges[0]) { _ in }
-    } else {
-      try sampleVideo(built, to: staged.url, canvas: project.canvas, settings: settings, ranges: ranges)
+    if frames <= settings.fullSampleLimit {
+      let built = try buildComposition(project, short: settings.short, cancelled: { self.cancelled })
+      let staged = try MediaScratch.shared.make(.video)
+      defer { withExtendedLifetime(staged) {} }
+      try encode(built, to: staged.url, canvas: project.canvas, settings: settings, frames: 0..<frames) { _ in }
+      try check()
+      guard let size = try staged.url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+        throw EditError.message(L("无法读取抽样文件大小。"))
+      }
+      return Int64(size)
     }
-    try check()
-    let info = try staged.url.resourceValues(forKeys: [.fileSizeKey])
-    guard let size = info.fileSize else { throw EditError.message(L("无法读取抽样文件大小。")) }
-    if ranges.count == 1 { return Int64(size) }
-    // Count fixed container overhead only once, while scaling per-frame tables.
-    let payload = AVURLAsset(url: staged.url).tracks(withMediaType: .video).first?.totalSampleDataLength ?? 0
-    let header = payload > 0 ? min(max(0, Int64(size) - payload), 1280) : 0
-    let sampled = Int64(ranges.reduce(0) { $0 + $1.count })
-    let video = header + ((Int64(size) - header) * Int64(frames) + sampled / 2) / sampled
-    return video + settings.audioBytes(for: project)
+
+    let coverage = ExportCoverage(project)
+    let content = coverage.contentSamples(settings)
+    let background = coverage.longestGap.map { gap -> Range<Int> in
+      let length = min(gap.count, 2 * settings.keyframeInterval)
+      let start = gap.lowerBound + (gap.count - length) / 2
+      return start..<(start + length)
+    }
+    let windows = content + [background].compactMap { $0 }
+    let graph = try buildMediaGraph(project, includeAudio: false,
+      clockCuts: windows.flatMap { [$0.lowerBound, $0.upperBound] }, cancelled: { self.cancelled })
+    let built = try buildComposition(project, short: settings.short, reusing: graph, cancelled: { self.cancelled })
+    var header: Int64 = 0
+    func videoBytes(_ ranges: [Range<Int>], representing total: Int) throws -> Int64 {
+      guard total > 0 else { return 0 }
+      let sampled = Int64(ranges.reduce(0) { $0 + $1.count })
+      guard sampled > 0 else { throw EditError.message(L("无法读取抽样文件大小。")) }
+      try check()
+      let staged = try MediaScratch.shared.make(.video)
+      defer { withExtendedLifetime(staged) {} }
+      try sampleVideo(built, to: staged.url, canvas: project.canvas, settings: settings, ranges: ranges)
+      try check()
+      guard let size = try staged.url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+        throw EditError.message(L("无法读取抽样文件大小。"))
+      }
+      let payload = AVURLAsset(url: staged.url).tracks(withMediaType: .video).first?.totalSampleDataLength ?? 0
+      let fixed = payload > 0 ? min(max(0, Int64(size) - payload), 1280) : 0
+      header = max(header, fixed)
+      return ((Int64(size) - fixed) * Int64(total) + sampled / 2) / sampled
+    }
+    var video = try videoBytes(content, representing: frames - coverage.emptyFrames)
+    if let background {
+      video += try videoBytes([background], representing: coverage.emptyFrames)
+    }
+    return header + video + settings.audioBytes(for: project)
   }
 
   // A single encoder carries rate-control history between quiet and busy
@@ -322,12 +501,19 @@ final class ExportJob {
         cancel()
       }
       guard reader.startReading() else { throw reader.error ?? failure }
+      // A stalled decoder must not hold the serial estimate queue forever.
+      let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+      watchdog.setEventHandler(handler: cancel)
+      watchdog.schedule(deadline: .now() + 10)
+      watchdog.resume()
+      defer { watchdog.cancel() }
       for _ in frames {
         try check()
         try autoreleasepool {
           guard let frame = output.copyNextSampleBuffer(), let buffer = frame.imageBuffer else {
             throw reader.error ?? failure
           }
+          watchdog.schedule(deadline: .now() + 10)
           let deadline = DispatchTime.now() + 10
           while !input.isReadyForMoreMediaData {
             try check()
@@ -360,7 +546,7 @@ final class ExportJob {
 
   private func encode(
     _ built: Composition, to tmp: URL, canvas: Canvas, settings: ExportSettings,
-    frames: Range<Int>, progress: (Double) -> Void
+    frames: Range<Int>, closedGOP: Bool = false, progress: (Double) -> Void
   ) throws {
     try check()
     let reader = try AVAssetReader(asset: built.asset)
@@ -369,7 +555,7 @@ final class ExportJob {
     writer.shouldOptimizeForNetworkUse = true
     let range = CMTimeRange(start: time(frames.lowerBound), duration: time(frames.count))
     let videoOut = try videoOutput(built, reader: reader)
-    let videoIn = try videoInput(writer, settings: settings, canvas: canvas)
+    let videoIn = try videoInput(writer, settings: settings, canvas: canvas, closedGOP: closedGOP)
     writer.add(videoIn)
     let audio = try audioStream(built.graph, reader: reader, writer: writer)
     try write(reader, writer, range: range, video: ExportStream(input: videoIn, output: videoOut),
@@ -402,11 +588,23 @@ final class ExportJob {
   ) throws -> ExportStream? {
     let tracks = graph.asset.tracks(withMediaType: .audio)
     guard !tracks.isEmpty else { return nil }
+    // Mixing 44.1 kHz AAC straight to 48 kHz can intermittently zero samples
+    // around packet boundaries. Resample once, at the writer, after mixing.
+    let nativeMix = tracks.allSatisfy { track in
+      guard let formats = track.formatDescriptions as? [CMAudioFormatDescription],
+        !formats.isEmpty else { return false }
+      return formats.allSatisfy {
+        CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate == 44_100
+      }
+    }
+    let mixRate: CMTimeScale = nativeMix ? 44_100 : Self.audioSampleRate
+    // Keep mixer output in float until AAC encoding. Converting gain ramps
+    // to Int16 here can round the same near-half sample in either direction.
     let audioOut = AVAssetReaderAudioMixOutput(
       audioTracks: tracks,
       audioSettings: [
-        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: Self.audioSampleRate, AVNumberOfChannelsKey: 2,
-        AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: mixRate, AVNumberOfChannelsKey: 2,
+        AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
         AVLinearPCMIsNonInterleaved: false,
       ])
     audioOut.audioMix = graph.audio
@@ -423,7 +621,7 @@ final class ExportJob {
     }
     reader.add(audioOut)
     writer.add(audioIn)
-    return ExportStream(input: audioIn, output: audioOut)
+    return ExportStream(input: audioIn, output: audioOut, pcmRate: mixRate)
   }
 
   private func write(
@@ -453,6 +651,7 @@ final class ExportJob {
     var video = video
     var audio = audio
     var lastProgress = 0.0
+    var idleDelay = 0.0005
     while video?.done == false || audio?.done == false {
       try check()
       try verifyIO(reader: reader, writer: writer)
@@ -468,8 +667,12 @@ final class ExportJob {
         }
         return videoTime != nil || audioTime != nil
       }
-      if !advanced && (video?.done == false || audio?.done == false) {
-        Thread.sleep(forTimeInterval: 0.004)
+      if advanced {
+        idleDelay = 0.0005
+      } else if video?.done == false || audio?.done == false {
+        // React promptly to short encoder stalls without spinning on slow I/O.
+        Thread.sleep(forTimeInterval: idleDelay)
+        idleDelay = min(0.004, idleDelay * 2)
       }
     }
     try check()
@@ -477,6 +680,8 @@ final class ExportJob {
     guard ((video ?? audio)?.samples ?? 0) > 0 else {
       throw EditError.message(video == nil ? L("导出没有收到音频采样。") : L("导出没有收到视频帧。"))
     }
+    if let video, video.blank != nil,
+      time(video.samples) != range.duration { throw BlankRunError.unsupported }
     writer.endSession(atSourceTime: range.end)
     let gate = DispatchSemaphore(value: 0)
     writer.finishWriting { gate.signal() }
@@ -487,7 +692,7 @@ final class ExportJob {
     }
   }
 
-  private func videoInput(_ writer: AVAssetWriter, settings: ExportSettings, canvas: Canvas) throws
+  private func videoInput(_ writer: AVAssetWriter, settings: ExportSettings, canvas: Canvas, closedGOP: Bool = false) throws
     -> AVAssetWriterInput
   {
     let size = canvas.size(settings.short)
@@ -495,6 +700,7 @@ final class ExportJob {
       AVVideoExpectedSourceFrameRateKey: fps,
       AVVideoMaxKeyFrameIntervalKey: settings.keyframeInterval,
     ]
+    if closedGOP { compression[kVTCompressionPropertyKey_AllowOpenGOP as String] = false }
     if settings.screenCompression {
       compression[kVTCompressionPropertyKey_Quality as String] = 0.75
     } else {
@@ -543,7 +749,63 @@ final class ExportJob {
   }
 }
 
+// Retain just one closed group of compressed video samples. Their decode
+// order may differ from presentation order, so shift both timestamps.
+private final class BlankPackets {
+  let range: Range<Int>
+  let skipped: Int
+  private var packets = [CMSampleBuffer]()
+  private var inserted = 0
+
+  init(range: Range<Int>, skipped: Int) {
+    self.range = range
+    self.skipped = skipped
+  }
+
+  func next(_ output: AVAssetReaderOutput) throws -> CMSampleBuffer? {
+    let packet: CMSampleBuffer
+    let shift: Int
+    if packets.count == range.count && inserted < skipped {
+      packet = packets[inserted % range.count]
+      shift = (inserted / range.count + 1) * range.count
+      inserted += 1
+    } else {
+      guard let next = output.copyNextSampleBuffer() else { return nil }
+      if next.numSamples == 0 { return next }
+      if inserted == 0 {
+        guard let frame = playbackFrame(next.presentationTimeStamp), time(frame) == next.presentationTimeStamp,
+          next.numSamples == 1, frame < range.upperBound, packets.isEmpty || range.contains(frame)
+        else { throw EditError.message(L("无法读取合成后的画面。")) }
+        if range.contains(frame) {
+          if packets.isEmpty {
+            let info = CMSampleBufferGetSampleAttachmentsArray(next, createIfNecessary: false)
+              as? [[String: Any]]
+            guard frame == range.lowerBound, info?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true
+            else { throw EditError.message(L("无法读取合成后的画面。")) }
+          }
+          packets.append(next)
+        }
+        return next
+      }
+      packet = next
+      shift = skipped
+    }
+    var timing = CMSampleTimingInfo()
+    guard CMSampleBufferGetSampleTimingInfo(packet, at: 0, timingInfoOut: &timing) == noErr else {
+      throw EditError.message(L("无法读取合成后的画面。"))
+    }
+    timing.presentationTimeStamp = timing.presentationTimeStamp + time(shift)
+    if timing.decodeTimeStamp.isNumeric { timing.decodeTimeStamp = timing.decodeTimeStamp + time(shift) }
+    var result: CMSampleBuffer?
+    guard CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: packet,
+      sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &result) == noErr,
+      let result else { throw EditError.message(L("无法读取合成后的画面。")) }
+    return result
+  }
+}
+
 private struct ExportStream {
+  var blank: BlankPackets?
   let input: AVAssetWriterInput
   let output: AVAssetReaderOutput
   var done = false
@@ -552,7 +814,10 @@ private struct ExportStream {
   private var audioTail: (next: CMTime, format: CMFormatDescription)?
   private var drained = false
 
-  init(input: AVAssetWriterInput, output: AVAssetReaderOutput) {
+  private let pcmRate: CMTimeScale
+
+  init(input: AVAssetWriterInput, output: AVAssetReaderOutput, pcmRate: CMTimeScale = ExportJob.audioSampleRate) {
+    self.pcmRate = pcmRate
     self.input = input
     self.output = output
   }
@@ -560,14 +825,14 @@ private struct ExportStream {
   mutating func step(until end: CMTime, writer: AVAssetWriter) throws -> CMTime? {
     guard !done, input.isReadyForMoreMediaData else { return nil }
     if !drained {
-      while let sample = output.copyNextSampleBuffer() {
+      while let sample = try nextSample() {
         let pts = sample.presentationTimeStamp
         if pts >= end { break }
         if !CMSampleBufferDataIsReady(sample) || sample.numSamples == 0 { continue }
         try append(sample, writer: writer)
         if padsAudioToEnd, let format = sample.formatDescription {
           audioTail = (
-            pts + CMTime(value: Int64(sample.numSamples), timescale: ExportJob.audioSampleRate),
+            pts + CMTime(value: Int64(sample.numSamples), timescale: pcmRate),
             format)
         }
         return pts
@@ -576,12 +841,17 @@ private struct ExportStream {
     }
     if let tail = audioTail, let silence = try silence(from: tail.next, until: end, format: tail.format) {
       try append(silence, writer: writer)
-      audioTail?.next = tail.next + CMTime(value: Int64(silence.numSamples), timescale: ExportJob.audioSampleRate)
+      audioTail?.next = tail.next + CMTime(value: Int64(silence.numSamples), timescale: pcmRate)
       return tail.next
     }
     if writer.status == .writing { input.markAsFinished() }
     done = true
     return nil
+  }
+
+  private func nextSample() throws -> CMSampleBuffer? {
+    if let blank { return try blank.next(output) }
+    return output.copyNextSampleBuffer()
   }
 
   private mutating func append(_ sample: CMSampleBuffer, writer: AVAssetWriter) throws {
@@ -592,11 +862,13 @@ private struct ExportStream {
   }
 
   private func silence(from start: CMTime, until end: CMTime, format: CMFormatDescription) throws -> CMSampleBuffer? {
-    // The mix reader emits interleaved, stereo, 16-bit PCM and may stop before the project ends.
-    let remaining = (end - start).convertScale(ExportJob.audioSampleRate, method: .roundTowardZero).value
+    // Pad in the mix format, before the writer converts to the AAC output rate.
+    let remaining = (end - start).convertScale(pcmRate, method: .roundTowardZero).value
     guard remaining > 0 else { return nil }
     let count = Int(min(8192, remaining))
-    let bytes = count * 4
+    guard let stride = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mBytesPerFrame,
+      stride > 0 else { throw EditError.message(L("无法补齐音频结尾的静音。")) }
+    let bytes = count * Int(stride)
     var block: CMBlockBuffer?
     var sample: CMSampleBuffer?
     guard CMBlockBufferCreateWithMemoryBlock(
