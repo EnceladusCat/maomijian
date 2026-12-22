@@ -58,13 +58,13 @@ struct RegionControls: View {
                   let item = CanvasObject(clip: c, frame: e.transport.frame, canvas: size, mediaSize: nil, style: nil)
                   move = CanvasMove(item: item, canvas: size, neighbors: e.canvasObjects(at: e.transport.frame, size: size))
                 }
-                guard let result = move?.translated(by: v.translation) else { return }
+                guard let result = move?.translated(by: v.translation, snapping: e.snapCanvas) else { return }
                 draft = result.clip.region
                 xGuide = result.x
                 yGuide = result.y
                 e.previewCanvas(result.clip)
               }.onEnded { v in
-                if let result = move?.translated(by: v.translation) { e.commitCanvas(result.clip) }
+                if let result = move?.translated(by: v.translation, snapping: e.snapCanvas) { e.commitCanvas(result.clip) }
                 draft = nil
                 move = nil
                 xGuide = nil

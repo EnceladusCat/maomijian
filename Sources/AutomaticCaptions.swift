@@ -74,12 +74,41 @@ final class AutomaticCaptions: ObservableObject {
   private var id: UUID?
   private var task: Task<[Clip], Error>?
   private var audioExport: ExportJob?
-  private struct Transcript {
-    let key: CaptionRecognitionKey
-    let window: Range<Int>
-    let words: [RecognizedSpeech]
+  private var transcripts = CaptionTranscriptCache()
+  #if compiler(>=6.2) && canImport(Speech)
+    // A stored property cannot reference a type introduced after macOS 14.
+    private var stagedModel: AnyObject?
+    @available(macOS 26, *)
+    private var warmup: Warmup? {
+      get { stagedModel as? Warmup }
+      set { stagedModel = newValue }
+    }
+  #endif
+
+  // Opening the generator may load an installed model. Never open a media
+  // file or request a language download until the user actually starts.
+  func prepare(language: CaptionLanguage, terms: [String]) {
+    #if compiler(>=6.2) && canImport(Speech)
+      if #available(macOS 26, *), stage == nil {
+        if let warmup, warmup.language == language, warmup.terms == terms { return }
+        discardPreparation()
+        let next = Warmup(language: language, terms: terms)
+        warmup = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self, weak next] in
+          if let self, let next, self.warmup === next { self.discardPreparation() }
+        }
+      }
+    #endif
   }
-  private var lastTranscript: Transcript?
+
+  func discardPreparation() {
+    #if compiler(>=6.2) && canImport(Speech)
+      if #available(macOS 26, *) {
+        warmup?.task.cancel()
+        warmup = nil
+      }
+    #endif
+  }
 
   static var available: Bool {
     #if compiler(>=6.2) && canImport(Speech)
@@ -118,18 +147,22 @@ final class AutomaticCaptions: ObservableObject {
         let export = ExportJob()
         self.id = id
         audioExport = export
-        let previous = lastTranscript
+        let history = transcripts
+        let pending = warmup
+        warmup = nil
+        let preparation = pending?.language == language && pending?.terms == terms ? pending?.task : nil
+        if preparation == nil { pending?.task.cancel() }
         stage = .preparingModel
         let work = Task.detached(priority: .userInitiated) { [weak self] in
+          defer { preparation?.cancel() }
           try Task.checkCancellation()
           guard let window = Self.speechWindow(project, within: audioWindow ?? 0..<project.duration)
           else { throw EditError.message(L("时间线上没有可导出的音频。")) }
           let key = CaptionRecognitionKey(project, language: language, terms: terms)
           let speech: [RecognizedSpeech]
           let start: Int
-          if let previous, previous.key == key,
-            previous.window == window || (captions != nil && previous.window.lowerBound <= window.lowerBound
-              && previous.window.upperBound >= window.upperBound) {
+          if let key, let previous = history.match(key, window: window, aligning: captions != nil) {
+            preparation?.cancel()
             start = previous.window.lowerBound
             if previous.window == window {
               speech = previous.words
@@ -145,8 +178,12 @@ final class AutomaticCaptions: ObservableObject {
               await MainActor.run { [weak self] in self?.report(.recognizing(progress), id: id) }
             }
             do {
+              let prepared = await withTaskCancellationHandler {
+                await preparation?.value
+              } onCancel: { preparation?.cancel() }
+              try Task.checkCancellation()
               speech = try await Self.transcribe(.timeline(project, window), language: language,
-                                                 terms: terms, ready: ready)
+                                                 terms: terms, prepared: prepared, ready: ready)
             } catch is CaptionAudioReader.Failure {
               // Unsupported decoder/format: retain the original file-based path.
               try Task.checkCancellation()
@@ -160,11 +197,11 @@ final class AutomaticCaptions: ObservableObject {
               speech = try await Self.transcribe(.file(audio.url), language: language, terms: terms, ready: ready)
             }
             try Task.checkCancellation()
-            if let key, !speech.isEmpty, speech.count <= 100_000,
+            if let key, !speech.isEmpty, speech.count <= CaptionTranscriptCache.limit,
               key == CaptionRecognitionKey(project, language: language, terms: terms) {
-              let transcript = Transcript(key: key, window: window, words: speech)
+              let transcript = CaptionTranscriptCache.Entry(key: key, window: window, words: speech)
               await MainActor.run { [weak self] in
-                if self?.id == id { self?.lastTranscript = transcript }
+                if self?.id == id { self?.transcripts.insert(transcript) }
               }
             }
           }
@@ -200,10 +237,11 @@ final class AutomaticCaptions: ObservableObject {
 
   func reset() {
     cancel()
-    lastTranscript = nil
+    transcripts = CaptionTranscriptCache()
   }
 
   func cancel() {
+    discardPreparation()
     id = nil
     task?.cancel()
     audioExport?.cancel()
@@ -216,23 +254,94 @@ final class AutomaticCaptions: ObservableObject {
 #if compiler(>=6.2) && canImport(Speech)
   @available(macOS 26, *)
   extension AutomaticCaptions {
+    // Make the format available as soon as possible. On an immediate
+    // click, opening the audio reader can overlap the rest of model loading.
+    private final class Prepared {
+      let module: SpeechTranscriber
+      let analyzer: SpeechAnalyzer
+      let format: AVAudioFormat
+      let loading: Task<Void, Error>
+
+      init(module: SpeechTranscriber, analyzer: SpeechAnalyzer, format: AVAudioFormat) {
+        self.module = module
+        self.analyzer = analyzer
+        self.format = format
+        loading = Task {
+          try Task.checkCancellation()
+          try await analyzer.prepareToAnalyze(in: format)
+        }
+      }
+
+      deinit { loading.cancel() }
+    }
+
+    private struct PreparationFailed: Error {}
+
+    private final class Warmup {
+      let language: CaptionLanguage
+      let terms: [String]
+      let task: Task<Prepared?, Never>
+
+      init(language: CaptionLanguage, terms: [String]) {
+        self.language = language
+        self.terms = terms
+        task = Task.detached(priority: .userInitiated) {
+          do {
+            guard SpeechTranscriber.isAvailable,
+              let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language.rawValue)),
+              await SpeechTranscriber.installedLocales.contains(locale) else { return nil }
+            try Task.checkCancellation()
+            let module = makeTranscriber(locale)
+            let modules = [module]
+            guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules)
+            else { return nil }
+            let analyzer = try await makeAnalyzer(modules, terms: terms)
+            try Task.checkCancellation()
+            return Prepared(module: module, analyzer: analyzer, format: format)
+          } catch { return nil }
+        }
+      }
+    }
+
+    private static func makeTranscriber(_ locale: Locale) -> SpeechTranscriber {
+      SpeechTranscriber(locale: locale, transcriptionOptions: [],
+        reportingOptions: [], attributeOptions: [.audioTimeRange])
+    }
+
+    private static func makeAnalyzer(_ modules: [any SpeechModule], terms: [String]) async throws -> SpeechAnalyzer {
+      let context = AnalysisContext()
+      context.contextualStrings = [.general: terms]
+      let analyzer = SpeechAnalyzer(modules: modules)
+      try await analyzer.setContext(context)
+      return analyzer
+    }
+
     private enum Input {
       case timeline(Project, Range<Int>)
       case file(URL)
     }
 
     private static func transcribe(
-      _ audio: Input, language: CaptionLanguage, terms: [String],
+      _ audio: Input, language: CaptionLanguage, terms: [String], prepared: Prepared? = nil,
       ready: @escaping (CaptionProgress) async -> Void
     ) async throws -> [RecognizedSpeech] {
       let requested = Locale(identifier: language.rawValue)
-      if SpeechTranscriber.isAvailable,
-        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested)
-      {
-        let recognizer = SpeechTranscriber(locale: locale, transcriptionOptions: [],
-          reportingOptions: [], attributeOptions: [.audioTimeRange])
-        return try await recognize(audio, module: recognizer, results: recognizer.results, terms: terms, ready: ready) {
-          $0.isFinal ? words($0.text, fallback: $0.range) : []
+      let transcriber: SpeechTranscriber?
+      if let prepared { transcriber = prepared.module }
+      else if SpeechTranscriber.isAvailable,
+        let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested) {
+        transcriber = makeTranscriber(locale)
+      } else { transcriber = nil }
+      if let recognizer = transcriber {
+        do {
+          return try await recognize(audio, module: recognizer, results: recognizer.results, terms: terms,
+                                     prepared: prepared, ready: ready) {
+            $0.isFinal ? words($0.text, fallback: $0.range) : []
+          }
+        } catch is PreparationFailed {
+          // A speculative load must never bypass the normal installation path.
+          try Task.checkCancellation()
+          return try await transcribe(audio, language: language, terms: terms, ready: ready)
         }
       }
       if let locale = await DictationTranscriber.supportedLocale(equivalentTo: requested) {
@@ -266,31 +375,46 @@ final class AutomaticCaptions: ObservableObject {
 
     private static func recognize<Results: AsyncSequence & Sendable>(
       _ audio: Input, module: any SpeechModule, results: Results, terms: [String],
-      ready: @escaping (CaptionProgress) async -> Void, extract: @escaping (Results.Element) -> [RecognizedSpeech]
+      prepared: Prepared? = nil, ready: @escaping (CaptionProgress) async -> Void, extract: @escaping (Results.Element) -> [RecognizedSpeech]
     ) async throws -> [RecognizedSpeech] {
       let modules = [module]
-      if let install = try await AssetInventory.assetInstallationRequest(supporting: modules) {
-        try await install.downloadAndInstall()
+      let analyzer: SpeechAnalyzer
+      if let prepared {
+        analyzer = prepared.analyzer
+      } else {
+        if let install = try await AssetInventory.assetInstallationRequest(supporting: modules) {
+          try await install.downloadAndInstall()
+        }
+        try Task.checkCancellation()
+        analyzer = try await makeAnalyzer(modules, terms: terms)
       }
-      try Task.checkCancellation()
-      let context = AnalysisContext()
-      context.contextualStrings = [.general: terms]
-      let analyzer = SpeechAnalyzer(modules: modules)
-      try await analyzer.setContext(context)
       let stream: CaptionAudioReader?
       let file: AVAudioFile?
       let audioDuration: Double
       switch audio {
       case .timeline(let project, let window):
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules)
-        else { throw CaptionAudioReader.Failure.incompatible }
+        let format: AVAudioFormat
+        if let prepared { format = prepared.format }
+        else if let compatible = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) {
+          format = compatible
+        } else { throw CaptionAudioReader.Failure.incompatible }
         // Open and prime the PCM reader while Speech loads the model.
-        async let prepared: Void = analyzer.prepareToAnalyze(in: format)
+        async let loading: Void = prepared == nil ? analyzer.prepareToAnalyze(in: format) : ()
         let reader = try CaptionAudioReader(project, window: window, format: format)
         try await withTaskCancellationHandler {
           try reader.prime()
         } onCancel: { reader.cancel() }
-        try await prepared
+        try await loading
+        if let prepared {
+          do {
+            try await withTaskCancellationHandler {
+              try await prepared.loading.value
+            } onCancel: { prepared.loading.cancel() }
+          } catch {
+            reader.cancel()
+            throw PreparationFailed()
+          }
+        }
         stream = reader
         file = nil
         audioDuration = time(window.count).seconds

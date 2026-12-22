@@ -4,7 +4,10 @@ struct TimelineClipboard: Codable {
   let clips: [Clip]
   let assets: [Media]
 
-  init(project: Project, selection: [UUID]) {
+  private let origin: Int?
+
+  init(project: Project, selection: [UUID], origin: Int? = nil) {
+    self.origin = origin
     let ids = Set(project.expandingGroups(selection))
     clips = project.clips.filter { ids.contains($0.id) }
     let usedAssets = Set(clips.compactMap(\.asset))
@@ -17,7 +20,8 @@ struct TimelineClipboard: Codable {
     copied.assets = assets
     copied.clips = clips
     try _ = copied.checked()
-    guard let first = clips.map(\.start).min(), start >= 0,
+    guard let first = origin ?? clips.map(\.start).min(), first >= 0,
+      clips.allSatisfy({ $0.start >= first }), start >= 0,
       start <= maxFrames - (copied.duration - first)
     else { throw EditError.message(L("粘贴的片段超出工程时长上限。")) }
 

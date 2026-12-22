@@ -8,7 +8,7 @@ struct AnnotationPanel: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 9) {
-        SectionName(name: L("添加到播放头"))
+        PanelTitle(name: L("标注"), icon: "pencil.tip", tint: UI.coral).help(L("添加到播放头"))
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 6) {
           ForEach(tools, id: \.self) { kind in
             AnnotationTile(kind: kind, active: e.regionTool == kind) { e.add(kind) }
@@ -61,7 +61,7 @@ private struct AnnotationTile: View {
     }
     .foregroundStyle(active || hovering ? .white : UI.muted)
     .padding(4).frame(maxWidth: .infinity)
-    .background(active ? UI.accent.opacity(0.19) : .white.opacity(hovering ? 0.08 : 0.025), in: shape)
+    .background(active ? UI.accent.opacity(0.25) : hovering ? UI.color(kind).opacity(0.15) : UI.well, in: shape)
     .accessibilityHidden(true)
     .overlay {
       AnnotationAction(label: kind.title, tip: tip, selected: active, add: add)

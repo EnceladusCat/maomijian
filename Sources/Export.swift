@@ -2,12 +2,12 @@ import AVFoundation
 import Foundation
 import VideoToolbox
 
-enum ExportCodec: String, CaseIterable {
+enum ExportCodec: String, CaseIterable, Codable {
   case h264 = "H.264"
   case hevc = "HEVC (H.265)"
   var format: AVVideoCodecType { self == .hevc ? .hevc : .h264 }
 }
-enum ExportQuality: String, CaseIterable {
+enum ExportQuality: String, CaseIterable, Codable {
   case balanced = "均衡"
   case screen = "录屏压缩"
   case high = "高质量"
@@ -20,7 +20,7 @@ enum ExportQuality: String, CaseIterable {
     return [.balanced, .high, .near]
   }
 }
-struct ExportSettings: Equatable {
+struct ExportSettings: Equatable, Codable {
   var short = 1080
   var codec = ExportCodec.hevc
   var quality = ExportQuality.balanced
@@ -60,23 +60,24 @@ struct ExportSettings: Equatable {
     return max(0.5, (target / 100_000).rounded() / 10)
   }
   // The writer mixes overlapping sources to a single AAC track.
-  func audioBytes(for project: Project) -> Int64 {
+  func audioBytes(for project: Project, span: Range<Int>? = nil) -> Int64 {
     let audible = Set(project.assets.filter(\.audio).map(\.id))
     guard !audible.isEmpty else { return 0 }
-    var end = 0, frames = 0
+    var end = span?.lowerBound ?? 0, frames = 0
     for clip in project.clips.sorted(by: { $0.start < $1.start }) where clip.kind.isMedia && clip.volume > 0 {
       guard let id = clip.asset, audible.contains(id) else { continue }
-      frames += max(0, clip.end - max(end, clip.start))
+      frames += max(0, min(clip.end, span?.upperBound ?? clip.end) - max(end, clip.start))
       end = max(end, clip.end)
     }
     return Int64(frames) * Int64(Self.audioBitrate) / Int64(8 * fps)
   }
 
-  func estimatedBytes(for project: Project) -> Int64 {
-    guard project.duration > 0 else { return 0 }
-    let seconds = Double(project.duration) / Double(fps)
+  func estimatedBytes(for project: Project, span: Range<Int>? = nil) -> Int64 {
+    let count = span?.count ?? project.duration
+    guard count > 0 else { return 0 }
+    let seconds = Double(count) / Double(fps)
     let video = seconds * videoMbps(canvas: project.canvas) * 1_000_000 / 8
-    return Int64(((video + Double(audioBytes(for: project))) * 1.01 + 32_768).rounded())
+    return Int64(((video + Double(audioBytes(for: project, span: span))) * 1.01 + 32_768).rounded())
   }
 }
 
@@ -88,13 +89,17 @@ struct ExportCoverage {
   let emptyFrames: Int
   var longestGap: Range<Int>? { gaps.max { $0.count < $1.count } }
 
-  init(_ project: Project) {
-    duration = project.duration
+  init(_ project: Project, span: Range<Int>? = nil) {
+    duration = span?.count ?? project.duration
+    let offset = span?.lowerBound ?? 0
     var end = 0
     var spaces = [Range<Int>]()
     for clip in project.clips.filter({ $0.kind != .audio }).sorted(by: { $0.start < $1.start }) {
-      if clip.start - end >= 5 * fps { spaces.append(end..<clip.start) }
-      end = max(end, clip.end)
+      if clip.start >= duration + offset { break }
+      if clip.end <= offset { continue }
+      let start = max(0, clip.start - offset)
+      if start - end >= 5 * fps { spaces.append(end..<start) }
+      end = max(end, min(clip.end - offset, duration))
     }
     if duration - end >= 5 * fps { spaces.append(end..<duration) }
     gaps = spaces
@@ -191,7 +196,7 @@ final class ExportJob {
 
   // Stage next to the destination. A failure or cancellation leaves any previous file intact.
   func run(
-    _ p: Project, to url: URL, settings: ExportSettings,
+    _ p: Project, to url: URL, settings: ExportSettings, span: Range<Int>? = nil,
     progress: @escaping (Double) -> Void
   ) throws {
     try check()
@@ -200,8 +205,12 @@ final class ExportJob {
     let staged = try MediaScratch.shared.make(.video, beside: url.deletingLastPathComponent())
     defer { withExtendedLifetime(staged) {} }
 
+    let frames = span ?? 0..<p.duration
+    guard !frames.isEmpty, frames.lowerBound >= 0, frames.upperBound <= p.duration else {
+      throw EditError.message(L("选区超出工程范围。"))
+    }
     var accelerated = false
-    if let run = BlankRun(p, settings: settings) {
+    if span == nil, let run = BlankRun(p, settings: settings) {
       do {
         let result = try MediaScratch.shared.make(.video, beside: url.deletingLastPathComponent())
         defer { withExtendedLifetime(result) {} }
@@ -218,7 +227,7 @@ final class ExportJob {
       let built = try buildComposition(p, short: settings.short, cancelled: { self.cancelled })
       try encode(
         built, to: staged.url, canvas: p.canvas, settings: settings,
-        frames: 0..<p.duration, progress: progress)
+        frames: frames, progress: progress)
     }
     try finish { try Self.commit(staged.url, url) }
     progress(1)
@@ -423,15 +432,19 @@ final class ExportJob {
     return try commit()
   }
 
-  func sampleSize(_ project: Project, settings: ExportSettings) throws -> Int64 {
+  func sampleSize(_ project: Project, settings: ExportSettings, span: Range<Int>? = nil) throws -> Int64 {
     try check()
-    let frames = project.duration
+    let frames = span?.count ?? project.duration
+    let offset = span?.lowerBound ?? 0
+    func absolute(_ range: Range<Int>) -> Range<Int> {
+      (range.lowerBound + offset)..<(range.upperBound + offset)
+    }
     guard frames > 0 else { return 0 }
     if frames <= settings.fullSampleLimit {
       let built = try buildComposition(project, short: settings.short, cancelled: { self.cancelled })
       let staged = try MediaScratch.shared.make(.video)
       defer { withExtendedLifetime(staged) {} }
-      try encode(built, to: staged.url, canvas: project.canvas, settings: settings, frames: 0..<frames) { _ in }
+      try encode(built, to: staged.url, canvas: project.canvas, settings: settings, frames: absolute(0..<frames)) { _ in }
       try check()
       guard let size = try staged.url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
         throw EditError.message(L("无法读取抽样文件大小。"))
@@ -439,12 +452,12 @@ final class ExportJob {
       return Int64(size)
     }
 
-    let coverage = ExportCoverage(project)
-    let content = coverage.contentSamples(settings)
+    let coverage = ExportCoverage(project, span: span)
+    let content = coverage.contentSamples(settings).map(absolute)
     let background = coverage.longestGap.map { gap -> Range<Int> in
       let length = min(gap.count, 2 * settings.keyframeInterval)
       let start = gap.lowerBound + (gap.count - length) / 2
-      return start..<(start + length)
+      return absolute(start..<(start + length))
     }
     let windows = content + [background].compactMap { $0 }
     let graph = try buildMediaGraph(project, includeAudio: false,
@@ -472,7 +485,7 @@ final class ExportJob {
     if let background {
       video += try videoBytes([background], representing: coverage.emptyFrames)
     }
-    return header + video + settings.audioBytes(for: project)
+    return header + video + settings.audioBytes(for: project, span: span)
   }
 
   // A single encoder carries rate-control history between quiet and busy
@@ -494,26 +507,17 @@ final class ExportJob {
       let reader = try AVAssetReader(asset: built.asset)
       let output = try videoOutput(built, reader: reader)
       reader.timeRange = CMTimeRange(start: time(frames.lowerBound), duration: time(frames.count))
-      let cancel = { if reader.status == .reading { reader.cancelReading() } }
-      lock.withLock { stopReading = cancel }
-      defer {
-        lock.withLock { stopReading = nil }
-        cancel()
-      }
+      // Let the estimator process own the timeout. Keep reader shutdown
+      // on this thread and give the encoder an independent sample lifetime.
+      output.alwaysCopiesSampleData = true
+      defer { if reader.status == .reading { reader.cancelReading() } }
       guard reader.startReading() else { throw reader.error ?? failure }
-      // A stalled decoder must not hold the serial estimate queue forever.
-      let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-      watchdog.setEventHandler(handler: cancel)
-      watchdog.schedule(deadline: .now() + 10)
-      watchdog.resume()
-      defer { watchdog.cancel() }
       for _ in frames {
         try check()
         try autoreleasepool {
           guard let frame = output.copyNextSampleBuffer(), let buffer = frame.imageBuffer else {
             throw reader.error ?? failure
           }
-          watchdog.schedule(deadline: .now() + 10)
           let deadline = DispatchTime.now() + 10
           while !input.isReadyForMoreMediaData {
             try check()

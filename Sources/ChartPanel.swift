@@ -27,10 +27,10 @@ struct ChartPanel: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 11) {
           HStack {
-            SectionName(name: L("图表"))
+            PanelTitle(name: L("图表"), icon: "chart.bar.xaxis", tint: UI.mint)
             Spacer(minLength: 4)
             Button(action: openCSV) {
-              Label(L("导入 CSV"), systemImage: "arrow.down.document")
+              Text(L("导入 CSV")).lineLimit(1).minimumScaleFactor(0.85)
             }.buttonStyle(QuietButton()).disabled(isLoading)
           }
           LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible())], spacing: 5) {

@@ -8,19 +8,20 @@ func finishWorkspaceTextEditing() {
 }
 
 enum UI {
-  static let panel = Color(red: 0.145, green: 0.165, blue: 0.206),
-    deep = Color(red: 0.097, green: 0.112, blue: 0.145)
-  static let well = Color(red: 0.185, green: 0.208, blue: 0.26),
-    accent = Color(red: 0.67, green: 0.65, blue: 1)
-  static let muted = Color(red: 0.70, green: 0.74, blue: 0.81)
-  static let buttonTint = Color(red: 1, green: 0.87, blue: 0.62)
-  static let mint = Color(red: 0.74, green: 0.91, blue: 0.82)
-  static let coral = Color(red: 0.98, green: 0.73, blue: 0.71)
+  // Keep the stage neutral, with brighter ink reserved for active tools.
+  static let deep = Color(red: 0.063, green: 0.071, blue: 0.122)
+  static let panel = Color(red: 0.119, green: 0.132, blue: 0.205)
+  static let well = Color(red: 0.174, green: 0.191, blue: 0.280)
+  static let accent = Color(red: 0.731, green: 0.654, blue: 1)
+  static let muted = Color(red: 0.731, green: 0.766, blue: 0.876)
+  static let buttonTint = Color(red: 1, green: 0.806, blue: 0.461)
+  static let mint = Color(red: 0.466, green: 0.933, blue: 0.824)
+  static let coral = Color(red: 1, green: 0.545, blue: 0.641)
   static func color(_ k: Kind) -> Color {
     switch k {
-    case .video: return Color(red: 0.48, green: 0.68, blue: 0.92)
-    case .audio: return Color(red: 0.45, green: 0.80, blue: 0.72)
-    case .caption: return Color(red: 0.98, green: 0.77, blue: 0.48)
+    case .video: return Color(red: 0.401, green: 0.742, blue: 1)
+    case .audio: return Color(red: 0.297, green: 0.862, blue: 0.735)
+    case .caption: return Color(red: 1, green: 0.763, blue: 0.387)
     case .zoom: return Color(red: 0.78, green: 0.60, blue: 0.92)
     case .chart: return mint
     case .editorial: return buttonTint
@@ -40,7 +41,7 @@ struct PrimaryButton: ButtonStyle {
       .padding(.horizontal, 11).frame(minHeight: 34)
       .foregroundStyle(UI.deep)
       .background(
-        tint.opacity(configuration.isPressed ? 0.78 : 1), in: shape
+        tint.opacity(configuration.isPressed ? 0.78 : 1).gradient, in: shape
       )
       .overlay {
         shape.strokeBorder(Color.white.opacity(hovering ? 0.76 : 0.28), lineWidth: 1)
@@ -57,10 +58,10 @@ struct QuietButton: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .font(.system(size: 11, weight: .semibold, design: .rounded))
-      .padding(.horizontal, 8).frame(minHeight: 26)
+      .padding(.horizontal, 8).frame(minHeight: 28)
       .foregroundStyle(hovering && enabled ? .white : UI.muted)
       .background(
-        Color.white.opacity(configuration.isPressed ? 0.17 : hovering ? 0.10 : 0.045),
+        (hovering && enabled ? UI.accent : Color.white).opacity(configuration.isPressed ? 0.25 : hovering && enabled ? 0.16 : 0.064),
         in: RoundedRectangle(cornerRadius: 6)
       ).contentShape(RoundedRectangle(cornerRadius: 6))
       .opacity(enabled ? 1 : 0.38)
@@ -95,18 +96,35 @@ struct Tool: View {
   let symbol: String, label: String
   var size: CGFloat = 25
   let act: () -> Void
+  @State private var hovering = false
+  @Environment(\.isEnabled) private var enabled
   var body: some View {
     Button(action: act) {
-      Image(systemName: symbol).frame(width: size, height: size).contentShape(Rectangle())
+      Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+        .frame(width: size, height: size)
+        .background(UI.accent.opacity(hovering && enabled ? 0.20 : 0), in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle()).onHover { hovering = $0 }
     }.buttonStyle(.plain).help(label).accessibilityLabel(label)
   }
 }
 struct SectionName: View {
   let name: String
   var body: some View {
-    Text(name).font(.system(size: 12, weight: .semibold)).foregroundStyle(UI.muted)
+    Text(name).font(.system(size: 12, weight: .bold, design: .rounded)).foregroundStyle(UI.muted)
   }
 }
+struct PanelTitle: View {
+  let name: String
+  let icon: String
+  let tint: Color
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: icon).foregroundStyle(tint).accessibilityHidden(true)
+      Text(name).lineLimit(1)
+    }.font(.system(size: 13, weight: .bold, design: .rounded)).fixedSize()
+  }
+}
+
 struct PlayerSurface: NSViewRepresentable {
   final class Surface: NSView {
     let video = AVPlayerLayer()
@@ -250,7 +268,10 @@ struct Preview: View {
   var body: some View {
     VStack(spacing: 0) {
       HStack {
-        SectionName(name: L("画布"))
+        ViewThatFits(in: .horizontal) {
+          SectionName(name: L("画布")).fixedSize()
+          Color.clear.frame(width: 0, height: 0)
+        }.layoutPriority(-1)
         ProjectColorPicker(title: L("画布背景"), hex: e.p.background) { color in
           e.change { $0.backgroundColor = color }
         }.labelsHidden().fixedSize().help(L("画布背景颜色")).accessibilityLabel(L("画布背景颜色"))
@@ -274,7 +295,7 @@ struct Preview: View {
           Text(L("720p 预览")).tag(720)
           Text(L("1080p 预览")).tag(1080)
         }.labelsHidden().fixedSize()
-      }.padding(.horizontal, 14).frame(height: 40)
+      }.padding(.horizontal, 10).frame(height: 40)
       GeometryReader { geo in
         let shape = e.p.canvas.size(540)
         let factor = min(
@@ -322,6 +343,9 @@ struct Preview: View {
               x: geo.size.width / 2 + pan.width + panGesture.width,
               y: geo.size.height / 2 + pan.height + panGesture.height)
           if e.p.clips.isEmpty && drawing == nil && colorPick == nil && regionTool == nil && !hand {
+            if e.p.assets.isEmpty && e.p.backgroundColor == nil {
+              EmptySkyline().allowsHitTesting(false).accessibilityHidden(true)
+            }
             EmptyWorkspaceMenu(e: e, recent: e.recentProjects)
               .padding(.horizontal, 14).padding(.vertical, 6)
           }
@@ -456,13 +480,13 @@ private struct CanvasControls: View {
           if move == nil {
             move = CanvasMove(item: object, canvas: size, neighbors: e.canvasObjects(at: t.frame, size: size))
           }
-          guard let result = move?.translated(by: v.translation) else { return }
+          guard let result = move?.translated(by: v.translation, snapping: e.snapCanvas) else { return }
           draft = result.clip
           xGuide = result.x
           yGuide = result.y
           e.previewCanvas(result.clip)
         }.onEnded { v in
-          if let result = move?.translated(by: v.translation) { e.commitCanvas(result.clip) }
+          if let result = move?.translated(by: v.translation, snapping: e.snapCanvas) { e.commitCanvas(result.clip) }
           clearGuides()
         })
       .onDisappear {
@@ -497,17 +521,24 @@ struct Library: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      HStack {
-        Text(L("素材")).font(.headline)
+      HStack(spacing: 5) {
+        PanelTitle(name: L("素材"), icon: "film.stack", tint: UI.color(.video))
         if !e.libraryIDs.isEmpty {
-          Button(L("插入所选（\(e.libraryIDs.count)）")) {
+          let title = L("插入所选（\(e.libraryIDs.count)）")
+          Button {
             let ids = Set(e.libraryIDs)
             e.insertAssets(e.p.assets.filter { ids.contains($0.id) }, at: e.transport.frame)
-          }.controlSize(.small)
+          } label: {
+            ViewThatFits(in: .horizontal) {
+              Text(title).fixedSize()
+              Label(String(e.libraryIDs.count), systemImage: "plus.rectangle.on.rectangle").fixedSize()
+            }
+          }.buttonStyle(QuietButton()).help(title).accessibilityLabel(title)
         }
-        Spacer()
+        Spacer(minLength: 0)
         Tool(symbol: "plus", label: L("导入素材"), act: e.importPanel)
-      }.padding(.horizontal, 14).frame(height: 40)
+          .foregroundStyle(UI.mint).background(UI.mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+      }.padding(.horizontal, 10).frame(height: 40)
       ImageEnhancementProgress(enhancement: e.imageEnhancement)
       if e.p.assets.isEmpty {
         Button(action: e.importPanel) {
@@ -515,7 +546,11 @@ struct Library: View {
             Image(systemName: "folder.badge.plus")
             Text(L("添加本地文件"))
             Spacer()
-          }.padding(12).background(UI.well, in: RoundedRectangle(cornerRadius: 6))
+          }.padding(12).foregroundStyle(UI.color(.video))
+            .background(UI.color(.video).opacity(0.065), in: RoundedRectangle(cornerRadius: 9))
+            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(UI.color(.video).opacity(0.46),
+              style: StrokeStyle(lineWidth: 1, dash: [4, 3])).allowsHitTesting(false) }
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).padding(.horizontal, 10)
       } else {
         GeometryReader { viewport in
@@ -560,11 +595,16 @@ struct Library: View {
           }
         }.frame(width: 50, height: 32).clipped().cornerRadius(4)
         VStack(alignment: .leading, spacing: 2) {
-          Text(m.name).lineLimit(1)
+          Text(m.name).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
           HStack(spacing: 5) {
-            Text(tc(m.frames)).monospacedDigit()
-            if m.video && m.audio {
-              Image(systemName: "speaker.wave.2").help(L("含音频")).accessibilityLabel(L("含音频"))
+            Text(tc(m.frames)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.80)
+              .layoutPriority(1)
+            ViewThatFits(in: .horizontal) {
+              if m.video && m.audio {
+                Image(systemName: "speaker.wave.2.fill").foregroundStyle(UI.mint)
+                  .help(L("含音频")).accessibilityLabel(L("含音频"))
+              }
+              Color.clear.frame(width: 0, height: 0)
             }
           }.font(.caption).foregroundStyle(UI.muted)
         }
@@ -576,7 +616,7 @@ struct Library: View {
       }
       Tool(symbol: "plus.circle", label: L("在播放头插入")) { e.append(m, at: e.transport.frame) }
     }.padding(3).background(
-      e.libraryIDs.contains(m.id) ? UI.accent.opacity(0.25) : .clear,
+      e.libraryIDs.contains(m.id) ? UI.color(.video).opacity(0.23) : .clear,
       in: RoundedRectangle(cornerRadius: 5)
     )
     .contextMenu {
@@ -614,7 +654,7 @@ private struct HeaderCommand: View {
       Image(systemName: symbol)
         .font(.system(size: 14, weight: .medium))
         .frame(width: 29, height: 30)
-        .foregroundStyle(hovered && enabled ? .white : enabled ? UI.muted : UI.muted.opacity(0.44))
+        .foregroundStyle(hovered && enabled ? .white : enabled ? (symbol == "record.circle" ? UI.coral : UI.muted) : UI.muted.opacity(0.44))
         .background(
           hovered && enabled ? UI.accent.opacity(0.16) : .clear,
           in: RoundedRectangle(cornerRadius: 7)
@@ -629,6 +669,33 @@ private struct HeaderCommand: View {
   }
 }
 
+private struct ProjectSwitcher: View {
+  let e: Editor
+  @ObservedObject var recent: RecentProjects
+  let name: String
+  let dirty: Bool
+
+  var body: some View {
+    Menu {
+      Button(L("打开工程…"), action: e.open)
+      if !recent.urls.isEmpty {
+        Divider()
+        ForEach(recent.urls, id: \.self) { url in
+          Button(recent.title(for: url)) { e.open(url) }
+        }
+      }
+    } label: {
+      HStack(spacing: 6) {
+        Text(name).lineLimit(1).truncationMode(.middle)
+        if dirty {
+          Circle().fill(UI.buttonTint).frame(width: 5, height: 5)
+            .help(L("有未保存的更改")).accessibilityLabel(L("有未保存的更改"))
+        }
+      }
+    }.menuStyle(.borderlessButton).help(name + " · " + L("最近使用"))
+  }
+}
+
 struct Workspace: View {
   @ObservedObject var e: Editor
   let recordScreen: () -> Void
@@ -636,31 +703,28 @@ struct Workspace: View {
   @State private var showsExportFormats = false
   @State private var focusedPreview = false
   // Keep the time scale and horizontal position when the timeline is unmounted.
+  @AppStorage("workspace.timelineShare") private var timelineShare = 0.35
   @State private var timelineZoom = 1.0
   @State private var timelineFirst = 0.0
   var body: some View {
     GeometryReader { geo in
+      let timelineHeight = TimelineDivider.height(share: timelineShare, available: geo.size.height)
       VStack(spacing: 1) {
-        HStack(spacing: 10) {
+        HStack(spacing: geo.size.width < 1020 ? 5 : 9) {
           SwiftUI.Canvas { context, size in
             context.withCGContext { graphics in
               BrandMark.draw(in: CGRect(origin: .zero, size: size), context: graphics)
             }
           }.frame(width: 27, height: 27).accessibilityHidden(true)
-          Text(AppLanguage.appName).font(.system(size: 19, weight: .bold))
+          Text(AppLanguage.appName).font(.system(size: 18, weight: .heavy, design: .rounded)).fixedSize()
           Divider().frame(height: 17)
           let name = e.url?.deletingPathExtension().lastPathComponent ?? L("未命名工程")
-          HStack(spacing: 6) {
-            Text(name).lineLimit(1).truncationMode(.middle).help(name)
-            if e.dirty {
-              Circle().fill(UI.buttonTint).frame(width: 4, height: 4)
-                .help(L("有未保存的更改")).accessibilityLabel(L("有未保存的更改"))
-            }
-          }.frame(maxWidth: 230, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-            .layoutPriority(1)
+          ProjectSwitcher(e: e, recent: e.recentProjects, name: name, dirty: e.dirty)
+            .frame(maxWidth: geo.size.width < 1020 ? 138 : 192, alignment: .leading).layoutPriority(1)
           NightCityBanner(transport: e.transport, exporting: e.progress != nil)
             .frame(maxWidth: .infinity).frame(height: 48)
             .allowsHitTesting(false).accessibilityHidden(true)
+          ActionFinder(e: e, recordScreen: recordScreen)
           HeaderCommand(symbol: "arrow.uturn.backward", label: L("撤销（⌘Z）"), action: e.undo).disabled(!e.canUndo)
           HeaderCommand(symbol: "arrow.uturn.forward", label: L("重做（⇧⌘Z）"), action: e.redo).disabled(!e.canRedo)
           HeaderCommand(symbol: "square.and.arrow.down", label: L("保存工程（⌘S）")) { e.save() }
@@ -695,11 +759,12 @@ struct Workspace: View {
           }
         }.frame(maxHeight: .infinity)
         if !focusedPreview {
+          TimelineDivider(share: $timelineShare, available: geo.size.height)
           Timeline(e: e, waveforms: e.waveforms, zoom: $timelineZoom, first: $timelineFirst)
-            .frame(height: bound(geo.size.height * 0.35, 215, 360))
+            .frame(height: timelineHeight)
         }
         EditorStatus(state: e.previewStatus)
-      }.background(UI.deep).foregroundStyle(Color.white).preferredColorScheme(.dark)
+      }.background(UI.deep).foregroundStyle(Color.white).preferredColorScheme(.dark).tint(UI.accent)
         .coordinateSpace(name: DropBandKey.coordinateSpace)
         .overlay { FileDropHighlight(drop: fileDrop) }
         .overlay {

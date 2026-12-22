@@ -20,9 +20,10 @@ struct TimelineSnap {
     self.limits = limits
   }
 
-  func placement(for requested: Double, per: Double) -> (shift: Int, guide: Int?) {
+  func placement(for requested: Double, per: Double, snapping: Bool = true) -> (shift: Int, guide: Int?) {
     let low = Double(limits.lowerBound), high = Double(limits.upperBound)
     let shift = Int(bound(requested, low, high).rounded())
+    if !snapping { return (shift, nil) }
     var closest: (shift: Int, guide: Int)?
     var distance = min(15, 6 / per)
     for anchor in anchors {
@@ -867,6 +868,7 @@ struct Project: Codable, Equatable {
   var captionTerms: String?
   var captionGlossary: String?
   var trackOrder: [String]?
+  var markers: [TimelineMarker]?
   var backgroundColor: String?
   var background: String { backgroundColor ?? "#000000" }
   var version = 1
@@ -916,6 +918,12 @@ struct Project: Codable, Equatable {
     guard version == 1, media.count == assets.count,
       Set(clips.map(\.id)).count == clips.count
     else { throw EditError.message(L("工程版本或素材编号无效。")) }
+    if let markers {
+      guard Set(markers.map(\.id)).count == markers.count,
+        Set(markers.map(\.frame)).count == markers.count,
+        markers.allSatisfy({ (0...maxFrames).contains($0.frame) && $0.name.count <= 120 })
+      else { throw EditError.message(L("时间线标记无效。")) }
+    }
     if let style = captionStyle, !style.valid { throw EditError.message(L("字幕样式超出范围。")) }
     for a in assets {
       guard a.frames > 0, a.frames <= maxFrames, a.path.hasPrefix("/") else {
@@ -987,7 +995,7 @@ struct Project: Codable, Equatable {
     return r.id
   }
   // Remove the same interval on every track so captions and audio stay in sync.
-  mutating func deleteInterval(_ start: Int, _ end: Int) {
+  mutating func deleteInterval(_ start: Int, _ end: Int, ripple: Bool = true) {
     guard start >= 0, end > start else { return }
     for boundary in [start, end] {
       let crossing = clips.filter { $0.start < boundary && $0.end > boundary }.map(\.id)
@@ -996,8 +1004,13 @@ struct Project: Codable, Equatable {
     clips.removeAll { $0.start >= start && $0.end <= end }
     let remaining = Set(clips.map(\.id))
     for i in clips.indices {
-      if clips[i].start >= end { clips[i].start -= end - start }
+      if ripple && clips[i].start >= end { clips[i].start -= end - start }
       if let id = clips[i].from, !remaining.contains(id) { clips[i].from = nil }
+    }
+    if ripple, var kept = markers {
+      kept.removeAll { (start..<end).contains($0.frame) }
+      for i in kept.indices where kept[i].frame >= end { kept[i].frame -= end - start }
+      markers = kept.isEmpty ? nil : kept
     }
     clearSingletonGroups()
   }

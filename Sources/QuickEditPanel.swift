@@ -8,6 +8,8 @@ struct QuickEditPanel: View {
   var body: some View {
     ScrollView {
       VStack(spacing: 7) {
+        PanelTitle(name: L("快剪"), icon: "bolt.fill", tint: UI.buttonTint)
+          .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4)
         let inset = editor.pictureInsetSelection
         let active = selection?.pictureInset != nil
         let insetDetail = active ? L("已启用") : inset?.backdrop != nil ? L("仅重叠段，最后选口播")
@@ -48,7 +50,7 @@ struct QuickEditPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         Image(systemName: appliesToSelection ? "arrow.left.arrow.right" : "plus").font(.system(size: 10, weight: .semibold)).foregroundStyle(UI.mint)
           .accessibilityHidden(true)
-      }.frame(maxWidth: .infinity, alignment: .leading)
+      }.padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
     }.buttonStyle(QuietButton()).disabled(!enabled)
   }
 }

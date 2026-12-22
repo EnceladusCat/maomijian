@@ -100,10 +100,10 @@ struct CanvasMove {
     yTargets = rects.flatMap { [$0.minY, $0.midY, $0.maxY] }
   }
 
-  func translated(by delta: CGSize) -> (clip: Clip, x: Guide?, y: Guide?) {
+  func translated(by delta: CGSize, snapping: Bool = true) -> (clip: Clip, x: Guide?, y: Guide?) {
     let rect = item.bounds.offsetBy(dx: delta.width, dy: delta.height)
-    let x = nearest([rect.minX, rect.midX, rect.maxX], targets: xTargets)
-    let y = nearest([rect.minY, rect.midY, rect.maxY], targets: yTargets)
+    let x = snapping ? nearest([rect.minX, rect.midX, rect.maxX], targets: xTargets) : nil
+    let y = snapping ? nearest([rect.minY, rect.midY, rect.maxY], targets: yTargets) : nil
     var clip = item.clip
     if clip.kind.isRegion {
       let width = rect.width / canvas.width, height = rect.height / canvas.height
@@ -233,6 +233,46 @@ struct CanvasPickSurface: NSViewRepresentable {
       guard let id = item.representedObject as? UUID, let editor = input?.editor,
         editor.p.clips.contains(where: { $0.id == id }) else { return }
       editor.pickCanvasClip(id)
+    }
+  }
+}
+
+enum CanvasAdjustment {
+  case nudge(CGSize), centerX, centerY, center
+}
+
+extension Editor {
+  var snapCanvas: Bool { snapping && !NSEvent.modifierFlags.contains(.option) }
+
+  // Use the rendered bounds so rotation and crop participate in centering.
+  func adjustCanvas(_ adjustment: CanvasAdjustment) {
+    guard !libraryFocus, !selectedIDs.isEmpty, cropID == nil, pathDrawingID == nil,
+          backgroundColorPick == nil, regionTool == nil else { return }
+    let ids = Set(selectedIDs)
+    let size = p.canvas.size(exportShort)
+    let objects = canvasObjects(at: transport.frame, size: size).filter { ids.contains($0.clip.id) }
+    guard !objects.isEmpty else { status = L("请先选中当前画面上的素材"); return }
+    let bounds = objects.reduce(CGRect.null) { $0.union($1.bounds) }
+    let center = CGSize(width: size.width / 2 - bounds.midX, height: size.height / 2 - bounds.midY)
+    let delta: CGSize
+    switch adjustment {
+    case let .nudge(value): delta = value
+    case .centerX: delta = CGSize(width: center.width, height: 0)
+    case .centerY: delta = CGSize(width: 0, height: center.height)
+    case .center: delta = center
+    }
+    guard delta.width.isFinite, delta.height.isFinite else { return }
+    var positions = [UUID: Clip]()
+    for object in objects where object.moveScale > 0 {
+      let move = CanvasMove(item: object, canvas: size, neighbors: [])
+      positions[object.clip.id] = move.translated(by: delta, snapping: false).clip
+    }
+    change { project in
+      for i in project.clips.indices {
+        guard let next = positions[project.clips[i].id] else { continue }
+        if next.kind.isRegion { project.clips[i].setRegion(next.region) }
+        else { project.clips[i].x = next.x; project.clips[i].y = next.y }
+      }
     }
   }
 }

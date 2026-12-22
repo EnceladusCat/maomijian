@@ -5,15 +5,18 @@ import SwiftUI
 private struct Needle: NSViewRepresentable {
   let t: Transport
   let first: Double, per: Double
+  var ruler = false
 
   func makeNSView(context: Context) -> Surface { Surface() }
 
   func updateNSView(_ view: Surface, context: Context) {
+    view.cap.isHidden = !ruler
     view.configure(t, first: first, per: per)
   }
 
   final class Surface: NSView {
     private let marker = CALayer()
+    let cap = CAShapeLayer()
     private weak var transport: Transport?
     private var observer: AnyCancellable?
     private var frameNumber = 0
@@ -22,7 +25,14 @@ private struct Needle: NSViewRepresentable {
     override init(frame: NSRect) {
       super.init(frame: frame)
       wantsLayer = true
-      marker.backgroundColor = NSColor(UI.accent).cgColor
+      marker.backgroundColor = NSColor(UI.coral).cgColor
+      let pointer = CGMutablePath()
+      pointer.addLines(between: [.init(x: 0, y: 10), .init(x: 10, y: 10), .init(x: 10, y: 5),
+                                 .init(x: 5, y: 0), .init(x: 0, y: 5)])
+      pointer.closeSubpath()
+      cap.path = pointer
+      cap.fillColor = marker.backgroundColor
+      marker.addSublayer(cap)
       layer?.addSublayer(marker)
     }
     required init?(coder: NSCoder) { nil }
@@ -51,7 +61,8 @@ private struct Needle: NSViewRepresentable {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       marker.isHidden = x < 0 || x > bounds.width
-      marker.frame = CGRect(x: x - 0.7, y: 0, width: 1.4, height: bounds.height)
+      marker.frame = CGRect(x: x - 0.875, y: 0, width: 1.75, height: bounds.height)
+      cap.frame = CGRect(x: -4.125, y: bounds.height - 10, width: 10, height: 10)
       CATransaction.commit()
     }
   }
@@ -81,6 +92,9 @@ private struct AlignmentLine: View {
 struct Timeline: View {
   @ObservedObject var e: Editor
   @ObservedObject var waveforms: WaveformStore
+  @State private var draft: TimelineSelection?
+  @State private var fixedBoundary: Int?
+  @State private var scrubbing = false
   @State private var groupOffset: CGFloat = 0
   @StateObject private var alignment = AlignmentState()
   @Binding var zoom: Double
@@ -88,7 +102,7 @@ struct Timeline: View {
   @State private var laneFrames = [String: CGRect]()
   @GestureState private var trackDrop: TrackDrop?
   private let marqueeSpace = "timelineMarquee"
-  let head = AppLanguage.current == .english ? 122.0 : 78.0
+  let head = AppLanguage.current == .english ? 128.0 : 90.0
 
   private struct TrackDrop {
     let destination: String, after: Bool
@@ -103,11 +117,18 @@ struct Timeline: View {
   @ViewBuilder private func trackHeader(_ track: TimelineTrack, order: [String]) -> some View {
     let label = HStack(spacing: 4) {
       Image(systemName: track.kind.icon).foregroundStyle(UI.color(track.kind)).frame(width: 13)
-      Text(track.name).font(.system(size: 11)).lineLimit(1).minimumScaleFactor(0.88).layoutPriority(1)
+      Text(track.name).truncationMode(.middle).font(.system(size: 11)).lineLimit(1).minimumScaleFactor(0.88).layoutPriority(1)
       Spacer(minLength: 0)
       Image(systemName: track.pinned ? "lock" : "line.3.horizontal")
         .font(.system(size: 8)).foregroundStyle(UI.muted.opacity(0.7))
-    }.padding(.horizontal, 8).frame(width: head).frame(maxHeight: .infinity).contentShape(Rectangle())
+    }.padding(.horizontal, 8).frame(width: head).frame(maxHeight: .infinity)
+      .background(UI.deep.opacity(0.55))
+      .overlay(alignment: .leading) { Rectangle().fill(UI.color(track.kind)).frame(width: 2) }
+      .contentShape(Rectangle())
+    let selectTrack = Button(L("选择整条轨道")) {
+      e.selected = nil
+      e.selectedIDs = e.p.expandingGroups(track.clips.map(\.id))
+    }
     if let index = order.firstIndex(of: track.id) {
       label.help(L("拖动轨道标题调整层级"))
         .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(marqueeSpace))
@@ -119,14 +140,52 @@ struct Timeline: View {
             }
           })
         .contextMenu {
+          selectTrack
+          Divider()
           Button(L("上移轨道")) { e.change { $0.moveTrack(track.id, to: order[index - 1]) } }
             .disabled(index == 0)
           Button(L("下移轨道")) { e.change { $0.moveTrack(track.id, to: order[index + 1]) } }
             .disabled(index + 1 == order.count)
         }
     } else {
-      label.help(L("字幕固定在最上方"))
+      label.help(L("字幕固定在最上方")).contextMenu { selectTrack }
     }
+  }
+  private func rulerGesture(left: Double, per: Double) -> some Gesture {
+    func frame(_ x: Double) -> Int { bound(Int((left + x / per).rounded()), 0, e.timelineDuration) }
+    func anchor(_ point: CGPoint) -> Int? {
+      let x = Double(point.x)
+      if NSEvent.modifierFlags.contains(.shift) { return frame(x) }
+      guard let span = e.timeSelection.range, point.y >= 11 else { return nil }
+      let startDistance = abs(x - (Double(span.lowerBound) - left) * per)
+      let endDistance = abs(x - (Double(span.upperBound) - left) * per)
+      guard min(startDistance, endDistance) <= 6 else { return nil }
+      return startDistance <= endDistance ? span.upperBound : span.lowerBound
+    }
+    func changed(_ drag: DragGesture.Value) {
+      if fixedBoundary == nil && !scrubbing {
+        finishWorkspaceTextEditing()
+        fixedBoundary = anchor(drag.startLocation)
+        if fixedBoundary == nil {
+          scrubbing = true
+          if e.timeSelection.range != nil { e.clearTimeSelection() }
+        }
+      }
+      let target = frame(drag.location.x)
+      if let fixedBoundary { draft = .spanning(fixedBoundary, target) }
+      e.scrub(target)
+    }
+    func ended(_ drag: DragGesture.Value) {
+      let target = frame(drag.location.x)
+      if let fixedBoundary, target != fixedBoundary {
+        e.selectTime(.spanning(fixedBoundary, target))
+        e.seek(min(fixedBoundary, target))
+      } else { e.seek(target) }
+      fixedBoundary = nil
+      draft = nil
+      scrubbing = false
+    }
+    return DragGesture(minimumDistance: 0).onChanged(changed).onEnded(ended)
   }
   var body: some View {
     GeometryReader { geo in
@@ -140,39 +199,40 @@ struct Timeline: View {
       let lanes = layout.lanes
       let order = layout.movableIDs
       let selected = Set(e.selectedIDs)
-      let toolbarHeight = 34.0
+      let toolbarHeight = 38.0
       let panHeight = limit > 0.5 ? 18.0 : 0
       VStack(spacing: 0) {
-        HStack(spacing: 9) {
-          Text(L("时间线")).font(.headline)
+        HStack(spacing: geo.size.width < 1020 ? 5 : 8) {
+          PanelTitle(name: L("时间线"), icon: "timeline.selection", tint: UI.coral)
           Divider().frame(height: 15)
-          Tool(symbol: "scissors", label: L("在播放头分割（⌘B）"), act: e.split).disabled(e.clip == nil)
+          Button(action: e.split) {
+            Label(L("分割"), systemImage: "scissors").fixedSize()
+          }.buttonStyle(QuietButton()).disabled(e.timelineDuration == 0)
+            .help(L("在播放头分割（⌘B）"))
           Tool(symbol: "square.split.2x2", label: L("批量切割（⇧⌘B）"), act: e.batchCut)
             .disabled(!e.canBatchCut)
           Tool(symbol: "link", label: L("编组（⌘G）"), act: e.groupSelection).disabled(!e.canGroup)
           Tool(symbol: "rectangle.on.rectangle.slash", label: L("取消编组（⇧⌘G）"), act: e.ungroupSelection)
             .disabled(!e.canUngroup)
           Tool(
-            symbol: "trash", label: e.selectedTransition == nil ? L("删除所选片段") : L("移除所选转场"),
+            symbol: "trash", label: e.timeSelection.range != nil ? L("删除时段并保留空档") : e.selectedTransition == nil ? L("删除所选片段") : L("移除所选转场"),
             act: e.remove
-          ).disabled(e.clip == nil && e.selectedTransition == nil)
+          ).disabled(e.clip == nil && e.selectedTransition == nil && e.timeSelection.range == nil)
           Tool(
             symbol: "arrow.right.and.line.vertical.and.arrow.left", label: L("删除所选时段并合拢所有轨道（⇧Delete）"),
             act: e.ripple
-          ).disabled(e.clip == nil)
+          ).disabled(e.clip == nil && e.timeSelection.range == nil)
+          TimelineControls(e: e, expanded: geo.size.width > 1020)
           Spacer()
-          Tool(symbol: "minus.magnifyingglass", label: L("缩小时间线")) {
-            zoom = max(1, zoom / 2)
-            first = min(first, max(0, total - seen * 2))
+          Tool(symbol: "scope", label: L("放大至选区")) { e.zoomRequest.send(.selection) }
+            .disabled(e.timeSelection.range == nil && e.selectedIDs.isEmpty)
+          Tool(symbol: "minus.magnifyingglass", label: L("缩小时间线")) { e.zoomRequest.send(.wider) }
+          if geo.size.width > 1060 {
+            Text(String(format: "%.1f×", zoom)).font(.caption.monospacedDigit()).foregroundStyle(UI.muted)
+              .frame(minWidth: 34)
           }
-          Tool(symbol: "plus.magnifyingglass", label: L("放大时间线")) {
-            zoom = min(zoom * 2, max(1, 32 * total / width))
-            first = max(0, Double(e.transport.frame) - seen / 8)
-          }
-          Tool(symbol: "arrow.left.and.right", label: L("适应整个工程")) {
-            zoom = 1
-            first = 0
-          }
+          Tool(symbol: "plus.magnifyingglass", label: L("放大时间线")) { e.zoomRequest.send(.closer) }
+          Tool(symbol: "arrow.left.and.right", label: L("适应整个工程")) { e.zoomRequest.send(.fit) }
         }.padding(.horizontal, 13).frame(height: toolbarHeight)
         HStack(spacing: 0) {
           Text(L("分:秒:帧")).font(.caption2).foregroundStyle(UI.muted).frame(width: head)
@@ -195,14 +255,21 @@ struct Timeline: View {
                 ctx.stroke(path, with: .color(UI.muted.opacity(0.55)))
               }
             }
-            Needle(t: e.transport, first: left, per: per).allowsHitTesting(false)
-          }.contentShape(Rectangle()).gesture(
-            DragGesture(minimumDistance: 0).onChanged {
-              e.scrub(Int((left + $0.location.x / per).rounded()))
-            }.onEnded {
-              finishWorkspaceTextEditing()
-              e.seek(Int((left + $0.location.x / per).rounded()))
-            })
+            Needle(t: e.transport, first: left, per: per, ruler: true).allowsHitTesting(false)
+            TimelineBand(selection: draft ?? e.timeSelection, first: left, per: per, ruler: true)
+          }.contentShape(Rectangle()).gesture(rulerGesture(left: left, per: per))
+            .help(L("按住 Shift 在时间尺上拖选"))
+            .overlay(alignment: .topLeading) {
+              ForEach(e.p.timelineMarkers.filter { Double($0.frame) >= left && Double($0.frame) <= left + seen }) { marker in
+                Image(systemName: "bookmark.fill").font(.system(size: 10)).foregroundStyle(UI.buttonTint)
+                  .frame(width: 13, height: 13).contentShape(Rectangle())
+                  .onTapGesture { e.navigate(to: marker.frame) }
+                  .contextMenu {
+                    Button(L("重命名标记")) { e.renameMarker(marker) }
+                    Button(L("移除标记")) { e.change { $0.toggleMarker(at: marker.frame) } }
+                  }.help(marker.title).offset(x: (Double(marker.frame) - left) * per - 6)
+              }
+            }
         }.frame(height: 22).padding(.trailing, 12).background(UI.deep)
         GeometryReader { viewport in
           ScrollView(.vertical) {
@@ -215,7 +282,9 @@ struct Timeline: View {
                     e: e, entry: entry, waveforms: waveforms, selected: selected, first: left, per: per,
                     seen: seen, width: width, viewport: viewport.frame(in: .named(DropBandKey.coordinateSpace)),
                     marqueeSpace: marqueeSpace, groupOffset: $groupOffset, showAlignment: alignment.show)
-                }.frame(height: ClipLane.rowHeight(lane.kind)).padding(.trailing, 12)
+                }.frame(height: ClipLane.rowHeight(lane.kind))
+                  .background(UI.color(lane.kind).opacity(0.044))
+                  .padding(.trailing, 12)
                   .overlay(alignment: trackDrop?.after == true ? .bottom : .top) {
                     if trackDrop?.destination == lane.id {
                       Rectangle().fill(UI.accent).frame(height: 2).allowsHitTesting(false)
@@ -239,6 +308,10 @@ struct Timeline: View {
             }.allowsHitTesting(false)
           }.coordinateSpace(name: marqueeSpace)
             .onPreferenceChange(MarqueeBounds<String>.self) { laneFrames = $0 }
+            .overlay {
+              TimelineBand(selection: draft ?? e.timeSelection, first: left, per: per)
+                .padding(.leading, head).padding(.trailing, 12).allowsHitTesting(false)
+            }
             .overlay { AlignmentLine(alignment: alignment, first: left, per: per, inset: head, width: width) }
         }
         if limit > 0.5 {
@@ -257,6 +330,14 @@ struct Timeline: View {
             Color.clear.preference(key: TimelineFileDropKey.self,
               value: TimelineFileDropTarget(bounds: target, first: left, pointsPerFrame: per))
           }
+        }
+        .onReceive(e.revealFrame) { frame in
+          if Double(frame) < left || Double(frame) >= left + seen {
+            first = bound(Double(frame) - seen * 0.4, 0, limit)
+          }
+        }
+        .onReceive(e.zoomRequest) { mode in
+          zoomTimeline(mode, width: width, total: total, seen: seen, left: left)
         }
         .onReceive(e.transport.$frame) { f in
         if e.transport.playing && (Double(f) < left || Double(f) > left + seen) {

@@ -62,7 +62,9 @@ struct ToolShelf: NSViewRepresentable {
     private var hosts = [ToolTab: NSView]()
     private var observation: AnyCancellable?
     private let railWidth: CGFloat = AppLanguage.current == .english ? 72 : 48
-    private let rowHeight: CGFloat = 43
+    private var rowHeight: CGFloat {
+      min(47, max(37, floor((bounds.height - 12) / CGFloat(ToolTab.allCases.count))))
+    }
 
     init(_ editor: Editor) {
       self.editor = editor
@@ -106,6 +108,10 @@ struct ToolShelf: NSViewRepresentable {
       strip.frame = CGRect(
         x: 0, y: 0, width: railWidth,
         height: max(bounds.height, 14 + rowHeight * CGFloat(buttons.count)))
+      for (index, tab) in ToolTab.allCases.enumerated() {
+        let rect = CGRect(x: 3, y: 6 + CGFloat(index) * rowHeight, width: railWidth - 6, height: rowHeight - 3)
+        if buttons[tab]?.frame != rect { buttons[tab]?.frame = rect }
+      }
       div.frame = CGRect(x: railWidth, y: 0, width: 1, height: bounds.height)
       panels.frame = CGRect(
         x: railWidth + 1, y: 0, width: max(0, bounds.width - railWidth - 1),
@@ -115,7 +121,7 @@ struct ToolShelf: NSViewRepresentable {
       if let existing = hosts[tab] { return existing }
       let root = tab.content(editor).frame(
         maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading
-      ).foregroundStyle(Color.white).preferredColorScheme(.dark)
+      ).foregroundStyle(Color.white).preferredColorScheme(.dark).tint(tab.tint)
       let view = NSHostingView(rootView: root)
       view.sizingOptions = []
       view.frame = panels.bounds
@@ -147,7 +153,6 @@ private final class ToolButton: NSButton {
   private var active = false
   private var hovering = false
   private var hoverArea: NSTrackingArea?
-  private let selectionBar = CALayer()
 
   init(tab: ToolTab, target: AnyObject, action: Selector) {
     self.tab = tab
@@ -164,22 +169,11 @@ private final class ToolButton: NSButton {
     focusRingType = .exterior
     wantsLayer = true
     layer?.cornerRadius = 7
-    layer?.addSublayer(selectionBar)
-    layer?.borderWidth = 1
-    selectionBar.cornerRadius = 1
     updateStyle()
   }
   required init?(coder: NSCoder) { fatalError() }
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-  override func layout() {
-    super.layout()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    selectionBar.frame = CGRect(x: 0, y: (bounds.height - 16) / 2, width: 2, height: 16)
-    CATransaction.commit()
-  }
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
@@ -209,20 +203,18 @@ private final class ToolButton: NSButton {
 
   private func updateStyle() {
     let tint = NSColor(tab.tint)
-    let color = active ? tint : hovering ? .white : NSColor(UI.muted)
+    let color = active ? NSColor(UI.deep) : hovering ? .white : NSColor(UI.muted)
     contentTintColor = color
     attributedTitle = NSAttributedString(
       string: LKey(tab.rawValue),
       attributes: [
-        .font: NSFont.systemFont(ofSize: 10.5, weight: .medium), .foregroundColor: color,
+        .font: NSFont.systemFont(ofSize: AppLanguage.current == .english ? 10 : 10.5, weight: active ? .semibold : .medium), .foregroundColor: color,
       ])
-    let fill = tint.withAlphaComponent(active ? 0.19 : hovering ? 0.10 : 0.02).cgColor
+    let fill = tint.withAlphaComponent(active ? 1 : hovering ? 0.16 : 0).cgColor
     let previous = layer?.presentation()?.backgroundColor ?? layer?.backgroundColor
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     layer?.backgroundColor = fill
-    layer?.borderColor = tint.withAlphaComponent(active ? 0.40 : hovering ? 0.24 : 0.08).cgColor
-    selectionBar.backgroundColor = active ? tint.cgColor : NSColor.clear.cgColor
     CATransaction.commit()
     if let previous, window?.isKeyWindow == true,
       !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

@@ -15,7 +15,7 @@ struct ExportFormatMenu: View {
         .disabled(!editor.canExportSubtitles)
       format(L("导出音频和字幕…"), icon: "square.stack") { editor.audioAndSubtitleExport() }
         .disabled(!editor.canExportAudio || !editor.canExportSubtitles)
-    }.padding(8).frame(width: 208)
+    }.padding(8).frame(width: AppLanguage.current == .english ? 263 : 227)
       .background(UI.deep, in: RoundedRectangle(cornerRadius: 12))
       .overlay {
         RoundedRectangle(cornerRadius: 12).strokeBorder(UI.muted.opacity(0.35))
@@ -30,7 +30,10 @@ struct ExportFormatMenu: View {
       dismiss()
       action()
     } label: {
-      Label(title, systemImage: icon).frame(maxWidth: .infinity, alignment: .leading)
+      HStack(spacing: 9) {
+        Image(systemName: icon).frame(width: 18).foregroundStyle(UI.buttonTint)
+        Text(title)
+      }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
     }.buttonStyle(QuietButton())
   }
 }

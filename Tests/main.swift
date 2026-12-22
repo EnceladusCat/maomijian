@@ -3,6 +3,13 @@ import AppKit
 import CoreText
 import Foundation
 
+if CommandLine.arguments.dropFirst().first == ExportEstimate.argument {
+  do {
+    try ExportEstimate.runWorker()
+    exit(0)
+  } catch { exit(1) }
+}
+
 do {
   var project = Project()
   project.clips = [Clip(kind: .caption, start: 0, length: 60 * fps)]
@@ -63,6 +70,29 @@ do {
   let crop = ScreenRecordingSize(points: CGSize(width: 501, height: 321), scale: 1)
   precondition(crop.width == 500 && crop.height == 320)
   print("Passed recording pause and resume, stale sample rejection, stop while paused, crop editing and capture size.")
+}
+
+do {
+  let suite = "recording-region-tests." + UUID().uuidString
+  let defaults = UserDefaults(suiteName: suite)!
+  defer { defaults.removePersistentDomain(forName: suite) }
+  let a = RecordingRegionMemory(display: "a", defaults: defaults)
+  let b = RecordingRegionMemory(display: "b", defaults: defaults)
+  let size = CGSize(width: 1000, height: 800)
+  precondition(RecordingRegion(size: size, memory: a).rect == RecordingRegion(size: size).rect)
+  let edge = CGRect(x: 899, y: 729, width: 101, height: 71)
+  a.save(edge, in: size)
+  precondition(b.restore(in: size) == nil)
+  b.save(CGRect(x: 20, y: 30, width: 300, height: 200), in: size)
+  let reopened = RecordingRegionMemory(display: "a", defaults: UserDefaults(suiteName: suite)!)
+  precondition(RecordingRegion(size: size, memory: reopened).rect == edge)
+  let half = CGSize(width: 500, height: 400)
+  precondition(a.restore(in: half) == CGRect(x: 436, y: 336, width: 64, height: 64))
+  precondition(b.restore(in: half) == CGRect(x: 10, y: 15, width: 150, height: 100))
+  precondition(a.restore(in: size) == edge)
+  defaults.set(Data("bad".utf8), forKey: "editor.recording.region.v1.a")
+  precondition(RecordingRegion(size: size, memory: a).rect == RecordingRegion(size: size).rect)
+  print("Passed per-display recording region persistence, resolution changes, edge and corrupt data.")
 }
 
 do {
@@ -4120,6 +4150,41 @@ if #available(macOS 26, *) {
     CaptionRecognitionKey(p, language: language, terms: terms)
   }
   let baseline = key(p)!
+  var history = CaptionTranscriptCache()
+  let words = [RecognizedSpeech(start: 0.1, end: 0.6, text: "One"),
+               RecognizedSpeech(start: 0.6, end: 1.5, text: " two.")]
+  history.insert(.init(key: baseline, window: 0..<60, words: words))
+  var other = p
+  other.clips[0].volume = 0.5
+  let mixed = key(other)!
+  precondition(history.match(mixed, window: 0..<60, aligning: false) == nil)
+  history.insert(.init(key: mixed, window: 0..<60, words: Array(words.prefix(1))))
+  let restored = history.match(baseline, window: 0..<60, aligning: false)!
+  precondition(restored.words.count == 2 && restored.words.last?.end == 1.5)
+  precondition(history.match(baseline, window: 0..<30, aligning: false) == nil)
+  precondition(history.match(baseline, window: 0..<30, aligning: true) != nil)
+  precondition(history.match(baseline, window: 0..<61, aligning: true) == nil)
+  let fixedID = UUID()
+  func rows(_ input: [RecognizedSpeech]) -> [Clip] {
+    CaptionSegmentation.captions(input, offset: 75, duration: 60, language: "en-US").map {
+      var row = $0
+      row.id = fixedID
+      return row
+    }
+  }
+  let originalRows = rows(words)
+  precondition(originalRows.first?.alignedCaptionSpeech?.valid == true && originalRows == rows(restored.words))
+  for i in 1...3 {
+    let custom = key(p, terms: [String(i)])!
+    precondition(history.match(custom, window: 0..<60, aligning: false) == nil)
+    history.insert(.init(key: custom, window: 0..<60, words: words))
+  }
+  precondition(history.match(baseline, window: 0..<60, aligning: false) == nil)
+  precondition(history.match(mixed, window: 0..<60, aligning: false) != nil)
+  history.insert(.init(key: baseline, window: 0..<60,
+    words: Array(repeating: words[0], count: CaptionTranscriptCache.limit)))
+  precondition(history.match(mixed, window: 0..<60, aligning: false) == nil)
+  print("Passed bounded speech history, exact audio keys, range guards, caption and highlight parity.")
   precondition(key(p, language: .mandarin) != baseline && key(p, terms: ["New"]) != baseline)
   p.clips[0].visualScale = 1.1
   precondition(key(p) == baseline && CaptionAudioReader.directClip(p) != nil)
@@ -4345,4 +4410,154 @@ if let input = ProcessInfo.processInfo.environment["MAOMI_NATIVE_MIX_QA"] {
     baseline = pcm
   }
   print("Passed AAC native mix, repeat decoded PCM, 48 kHz stereo output and padded silence.")
+}
+
+do {
+  precondition(TimelineTime.parse("1:02:09") == 62 * fps + 9)
+  precondition(TimelineTime.parse("01：05") == 65 * fps)
+  precondition(TimelineTime.parse("2.5") == 75)
+  for invalid in ["NaN", "inf", "-1", "3:60", "00:00:30", "1::5", "99999999999999999999"] {
+    precondition(TimelineTime.parse(invalid) == nil)
+  }
+  var selection = TimelineSelection.spanning(60, 10)
+  precondition(selection.range == 10..<60)
+  selection.mark(60, isStart: true)
+  precondition(selection.range == nil && selection.end == nil)
+  selection.mark(75, isStart: false)
+  precondition(selection.range == 60..<75)
+  let snap = TimelineSnap(anchors: [10], targets: [40], limits: -10...45)
+  precondition(snap.placement(for: 29, per: 2).shift == 30)
+  precondition(snap.placement(for: 29, per: 2, snapping: false).shift == 29)
+  precondition(snap.placement(for: -20, per: 2, snapping: false).shift == -10)
+  print("Passed timecode, range boundaries, snapping and temporary bypass.")
+}
+
+do {
+  var p = Project()
+  p.clips = [Clip(kind: .text, start: 10, length: 60), Clip(kind: .caption, start: 30, length: 100),
+             Clip(kind: .rectangle, start: 150, length: 25)]
+  let old = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p))
+  precondition(old.timelineMarkers.isEmpty)
+  for f in [150, 40, 35, 38, 38] { p.toggleMarker(at: f) }
+  p.markers?[0].name = "start"
+  let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p)).checked()
+  precondition(restored == p && p.timelineMarkers.map(\.frame) == [35, 40, 150])
+  precondition(p.editPoint(from: 40, forward: true, markersOnly: false) == 70)
+  precondition(p.editPoint(from: 40, forward: false, markersOnly: true) == 35)
+  precondition(p.emptyIntervals == [0..<10, 130..<150])
+  var tightened = p
+  tightened.closeGaps(p.emptyIntervals)
+  precondition(tightened.emptyIntervals.isEmpty && tightened.duration == 145)
+  precondition(tightened.timelineMarkers.map(\.frame) == [25, 30, 120])
+  var blank = p
+  blank.deleteInterval(35, 40, ripple: false)
+  precondition(blank.emptyIntervals.contains(35..<40) && blank.markers == p.markers)
+  var ripple = p
+  ripple.deleteInterval(35, 40)
+  precondition(ripple.duration == 170 && ripple.timelineMarkers.map(\.frame) == [35, 145])
+  _ = try ripple.checked()
+  var copy = Project()
+  let ids = try p.clipboard(for: 0..<45).paste(into: &copy, at: 100)
+  precondition(ids.count == 2 && copy.clips.map(\.start) == [110, 130] && copy.duration == 145)
+  precondition(Set(ids).isDisjoint(with: p.clips.map(\.id)))
+  copy.trimSelection(Set(ids), at: 135, start: true)
+  precondition(copy.clips.allSatisfy { $0.start == 135 && $0.length == 10 })
+  _ = try copy.checked()
+  print("Passed marker persistence, track-safe gaps, range copy, trim and ripple boundaries.")
+}
+
+if let input = ProcessInfo.processInfo.environment["MAOMI_RANGE_QA"] {
+  // At least four seconds of video with audio. Write test exports only in the QA directory.
+  let media = try inspect(URL(fileURLWithPath: input))
+  let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  var p = Project()
+  p.assets = [media]
+  p.clips = [Clip(kind: .video, asset: media.id, start: 0, length: 4 * fps)]
+  let span = 66..<111
+  let movie = folder.appendingPathComponent("excerpt.mp4")
+  let sound = folder.appendingPathComponent("excerpt.m4a")
+  let settings = ExportSettings(short: 720)
+  let estimate = try ExportJob().sampleSize(p, settings: settings, span: span)
+  precondition(estimate > 0 && ExportCoverage(p, span: span).duration == span.count)
+  // The worker must fail independently, and failures must not poison the next estimate.
+  let options = ExportOptions(settings: settings, project: p, span: span)
+  defer { options.cancelSample() }
+  func waitForEstimate() {
+    let end = Date().addingTimeInterval(30)
+    while options.sampledBytes == nil && !options.sampleError {
+      precondition(Date() < end)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+  }
+  options.settings.short = 0
+  waitForEstimate()
+  precondition(options.sampleError && options.sampledBytes == nil)
+  options.settings = settings
+  waitForEstimate()
+  guard let cached = options.sampledBytes, cached > 0 else { fatalError("No estimate") }
+  options.settings.quality = .high
+  precondition(options.sampledBytes == nil)
+  options.settings = settings
+  precondition(!options.sampling && !options.sampleError && options.sampledBytes == cached)
+  print("Passed isolated size estimate failure, retry, nonzero range and cache reuse.")
+  try ExportJob().run(p, to: movie, settings: settings, span: span) { _ in }
+  try ExportJob().runAudio(p, to: sound, frames: span) { _ in }
+  for url in [movie, sound] {
+    let output = AVURLAsset(url: url)
+    precondition(abs(output.duration.seconds - 1.5) < 0.001)
+    precondition(!output.tracks(withMediaType: .audio).isEmpty)
+    if url == movie { precondition(!output.tracks(withMediaType: .video).isEmpty) }
+  }
+  print("Passed nonzero-start MP4 and M4A selection exports and sample estimate.")
+}
+
+do {
+  let size = CGSize(width: 1920, height: 1080)
+  let c = Clip(kind: .rectangle, start: 0, length: 60)
+  let item = CanvasObject(clip: c, frame: 15, canvas: size, mediaSize: nil, style: nil)
+  let move = CanvasMove(item: item, canvas: size, neighbors: [])
+  let delta = CGSize(width: 1, height: -1)
+  let free = move.translated(by: delta, snapping: false)
+  precondition(abs((free.clip.x - c.x) * size.width - 1) < 0.00001)
+  precondition(abs((free.clip.y - c.y) * size.height + 1) < 0.00001)
+  precondition(free.x == nil && free.y == nil)
+  let locked = move.translated(by: delta)
+  precondition(locked.x != nil && locked.y != nil)
+  print("Passed pixel nudging independent of canvas snap guides.")
+}
+
+do {
+  let editor = Editor()
+  func search(_ text: String) -> [WorkspaceActions.Entry] {
+    WorkspaceActions.matches(text, editor: editor, recordScreen: {})
+  }
+  let source = Media(path: "/tmp/Finder-测试录屏.mp4", frames: 180, video: true, audio: true)
+  editor.change { $0.assets = [source] }
+  precondition(search("  vhs ").isEmpty)
+  precondition(search("no-matching-action-555").isEmpty)
+  let files = search("finder-测试")
+  precondition(files.count == 1 && editor.p.clips.isEmpty)
+  files[0].run()
+  precondition(editor.p.clips.count == 1 && editor.p.clips[0].asset == source.id)
+  editor.selected = editor.p.clips.first?.id
+  let filters = search(" vhs ")
+  precondition(filters.count == 1)
+  filters[0].run()
+  precondition(editor.p.clips[0].filters.map(\.look) == [.vhs])
+  let dissolve = search(LKey(TransitionLook.dissolve.rawValue))
+  precondition(dissolve.count == 1)
+  dissolve[0].run()
+  let ends = TransitionTarget.ends(of: editor.p.clips[0])
+  precondition(ends.count == 2 && ends.allSatisfy { editor.p.transitionEffect($0)?.style == .dissolve })
+  precondition(TimelineDivider.height(share: 0.35, available: 800) == 280)
+  precondition(TimelineDivider.height(share: 0.02, available: 612) == 158)
+  precondition(TimelineDivider.height(share: 0.99, available: 612) <= 240)
+  for width in [95.0, 210.0] {
+    precondition(TransportBar.scrubFrame(-1, width: width, duration: 177) == 0)
+    precondition(TransportBar.scrubFrame(width / 2, width: width, duration: 177) == 89)
+    precondition(TransportBar.scrubFrame(width + 4, width: width, duration: 177) == 177)
+  }
+  print("Passed action search, insertion, filters, transitions, timeline sizing and preview scrub targets.")
 }

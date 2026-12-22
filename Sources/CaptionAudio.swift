@@ -1,8 +1,34 @@
 import AVFoundation
 import Foundation
 
-// Only the most recent recognition lives in memory. Keep the unsegmented
-// words so edits to caption text or line breaks don't force another decode.
+// Keep a bounded project-local history for switching between a selected
+// recording and the mix. Re-run text correction with the current glossary.
+struct CaptionTranscriptCache {
+  static let limit = 100_000
+  struct Entry {
+    let key: CaptionRecognitionKey
+    let window: Range<Int>
+    let words: [RecognizedSpeech]
+  }
+  private var entries = [Entry]()
+
+  func match(_ key: CaptionRecognitionKey, window: Range<Int>, aligning: Bool) -> Entry? {
+    entries.first { entry in
+      entry.key == key && (entry.window == window ||
+        (aligning && entry.window.lowerBound <= window.lowerBound && entry.window.upperBound >= window.upperBound))
+    }
+  }
+
+  mutating func insert(_ entry: Entry) {
+    guard !entry.words.isEmpty, entry.words.count <= Self.limit else { return }
+    entries.removeAll { $0.window == entry.window && $0.key == entry.key }
+    entries.insert(entry, at: 0)
+    while entries.count > 4 || entries.reduce(0, { $0 + $1.words.count }) > Self.limit {
+      entries.removeLast()
+    }
+  }
+}
+
 struct CaptionRecognitionKey: Equatable {
   private struct FileRevision: Equatable {
     let id: UUID

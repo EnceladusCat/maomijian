@@ -5,9 +5,9 @@ final class ExportOptions: ObservableObject {
     didSet {
       if oldValue != settings {
         cancelSample()
-        sampledBytes = nil
+        sampledBytes = estimates.first { $0.settings == settings }?.bytes
         sampleError = false
-        scheduleSample()
+        if sampledBytes == nil { scheduleSample() }
       }
     }
   }
@@ -16,19 +16,25 @@ final class ExportOptions: ObservableObject {
   @Published private(set) var sampleError = false
   private static let queue = DispatchQueue(label: "export.size", qos: .utility)
   private var pending: DispatchWorkItem?
-  private var job: ExportJob?
+  private var job: ExportEstimate?
+  // The project and range are immutable for the lifetime of this sheet.
+  private var estimates: [(settings: ExportSettings, bytes: Int64)] = []
   let project: Project
   let coverage: ExportCoverage
+  let span: Range<Int>?
   var preliminaryBytes: Int64? {
     guard !settings.screenCompression, coverage.gaps.isEmpty else { return nil }
-    return settings.estimatedBytes(for: project)
+    return settings.estimatedBytes(for: project, span: span)
   }
-  init(settings: ExportSettings, project: Project) {
+  init(settings: ExportSettings, project: Project, span: Range<Int>? = nil) {
+    self.span = span
     self.settings = settings
     self.project = project
-    coverage = ExportCoverage(project)
+    coverage = ExportCoverage(project, span: span)
     scheduleSample()
   }
+
+  deinit { job?.cancel() }
 
   private func scheduleSample() {
     let work = DispatchWorkItem { [weak self] in self?.sample() }
@@ -46,20 +52,23 @@ final class ExportOptions: ObservableObject {
   private func sample() {
     pending?.cancel()
     pending = nil
-    let task = ExportJob()
+    let task = ExportEstimate()
     job = task
     sampling = true
     sampleError = false
-    let project = project
+    let project = project, span = span
     let settings = settings
     Self.queue.async { [weak self] in
-      let result = Result { try task.sampleSize(project, settings: settings) }
+      let result = Result { try task.measure(project, settings: settings, span: span) }
       DispatchQueue.main.async {
         guard let self, self.job === task else { return }
         self.job = nil
         self.sampling = false
         switch result {
-        case .success(let bytes): self.sampledBytes = bytes
+        case .success(let bytes):
+          if self.estimates.count == 8 { self.estimates.removeFirst() }
+          self.estimates.append((settings, bytes))
+          self.sampledBytes = bytes
         case .failure: self.sampleError = true
         }
       }
@@ -78,10 +87,10 @@ struct ExportSettingsView: View {
     let displayed = estimated.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
     VStack(alignment: .leading, spacing: 9) {
       HStack {
-        Text(L("导出 MP4")).font(.headline)
+        Text(options.span == nil ? L("导出 MP4") : L("导出选区 MP4")).font(.headline)
         Spacer()
         Text(L("导出时长")).foregroundStyle(UI.muted)
-        Text(tc(project.duration)).monospacedDigit().help(L("分:秒:帧"))
+        Text(tc(options.coverage.duration)).monospacedDigit().help(L("分:秒:帧"))
       }.padding(.bottom, 5)
       HStack(spacing: 14) {
         Picker(
@@ -162,11 +171,12 @@ struct ExportSettingsView: View {
 
   private func estimateNote(settings: ExportSettings) -> String {
     if let gap = options.coverage.longestGap {
+      let offset = options.span?.lowerBound ?? 0
       if options.sampleError { return L("无法完成抽样，请重试或切换压缩档位。") }
       if gap.upperBound < options.coverage.duration {
-        return L("画面空档 \(tc(gap.lowerBound)) – \(tc(gap.upperBound))，之后还有片段。")
+        return L("画面空档 \(tc(gap.lowerBound + offset)) – \(tc(gap.upperBound + offset))，之后还有片段。")
       }
-      return L("从 \(tc(gap.lowerBound)) 到结尾只有画布背景。")
+      return L("从 \(tc(gap.lowerBound + offset)) 到结尾只有画布背景。")
     }
     if options.sampleError {
       return settings.screenCompression ? L("无法完成抽样，请重试或切换压缩档位。") : L("无法完成抽样，当前显示码率估算。")
@@ -176,7 +186,7 @@ struct ExportSettingsView: View {
         ? L("有损压缩。抽样可比较本档与其他档位的预计大小。")
         : L("按目标码率估算。简单画面通常更小，抽样可纳入画面复杂度。")
     }
-    return options.project.duration <= settings.fullSampleLimit
+    return options.coverage.duration <= settings.fullSampleLimit
       ? L("这次试编码覆盖了整段。")
       : L("根据分段试编码估算，实际大小随画面变化。")
   }

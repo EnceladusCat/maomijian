@@ -52,6 +52,7 @@ struct SoundPanel: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 7) {
+        PanelTitle(name: L("音效"), icon: "waveform", tint: UI.mint).padding(.bottom, 4)
         ForEach(BuiltInSound.library, id: \.self) { sound in
           let url = sound.url
           HStack(spacing: 7) {
@@ -61,6 +62,7 @@ struct SoundPanel: View {
             ) {
               if let url { audition.toggle(url) { e.error = $0 } }
             }
+            .foregroundStyle(UI.mint).background(UI.mint.opacity(0.12), in: Circle())
             VStack(alignment: .leading, spacing: 2) {
               Text(sound.name).font(.system(size: 12, weight: .semibold))
               Text(sound.title).font(.caption).foregroundStyle(UI.muted)

@@ -8,7 +8,7 @@ struct FilterPanel: View {
     let clips = editor.selectedClips.filter { $0.kind.supportsFilters }
     ScrollView {
       VStack(alignment: .leading, spacing: 8) {
-        Text(L("滤镜")).font(.headline)
+        PanelTitle(name: L("滤镜"), icon: "camera.filters", tint: UI.accent)
         if clips.isEmpty {
           Text(L("在时间线上选择图片、视频或快剪图形。")).foregroundStyle(UI.muted).font(.caption)
         }

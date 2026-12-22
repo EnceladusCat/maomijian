@@ -80,11 +80,16 @@ struct ClipLane: NSViewRepresentable {
         let selected = data.selection.contains(p.clip.id)
         let path = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
         let col = NSColor(UI.color(p.clip.kind))
-        col.withAlphaComponent(selected ? 0.45 : 0.27).setFill()
+        col.withAlphaComponent(selected ? 0.39 : 0.21).setFill()
         path.fill()
-        (selected ? NSColor.white : col.withAlphaComponent(0.7)).setStroke()
+        (selected ? NSColor.white : col.withAlphaComponent(0.52)).setStroke()
         path.lineWidth = selected ? 1.5 : 1
         path.stroke()
+        if box.width >= 14 && full.minX >= bounds.minX {
+          col.setFill()
+          NSBezierPath(roundedRect: NSRect(x: box.minX + 2, y: box.minY + 4, width: 2,
+                                          height: box.height - 8), xRadius: 1, yRadius: 1).fill()
+        }
         if let wave = p.waveform {
           drawWaveform(wave, clip: p.clip, full: full, visible: box, layout: data)
         }
@@ -201,7 +206,9 @@ struct ClipLane: NSViewRepresentable {
       guard let d = layoutData, let editor else { return nil }
       let point = convert(event.locationInWindow, from: nil)
       let clip = d.pieces.last(where: { rect($0.clip, d).contains(point) })?.clip
-      guard clip != nil || editor.canPasteClips else { return nil }
+      let frame = bound(Int((d.first + point.x / d.per).rounded()), 0, editor.timelineDuration)
+      let gap = clip == nil && editor.p.emptyIntervals.contains(where: { $0.contains(frame) })
+      guard clip != nil || gap || editor.canPasteClips else { return nil }
       window?.makeFirstResponder(self)
       let menu = NSMenu()
       menu.autoenablesItems = false
@@ -216,9 +223,29 @@ struct ClipLane: NSViewRepresentable {
         add(L("剪切"), #selector(cutClips), shortcut: "x")
         add(L("复制"), #selector(copyClips), shortcut: "c")
       }
-      add(L("粘贴"), #selector(pasteClips), shortcut: "v", enabled: editor.canPasteClips)
+      if clip == nil {
+        add(L("在此粘贴"), #selector(pasteAt(_:)), enabled: editor.canPasteClips)
+        menu.items.last?.representedObject = frame
+        if gap {
+          add(L("合拢当前空档"), #selector(closeGap(_:)))
+          menu.items.last?.representedObject = frame
+        }
+      } else {
+        add(L("粘贴"), #selector(pasteClips), shortcut: "v", enabled: editor.canPasteClips)
+      }
       if let clip {
+        add(L("创建副本"), #selector(duplicate), shortcut: "d")
         add(L("删除"), #selector(deleteClips))
+        add(L("选取片段所在时段"), #selector(selectTime))
+        add(L("修剪开头至播放头"), #selector(trimStart))
+        add(L("修剪结尾至播放头"), #selector(trimEnd))
+        if let media = editor.p.asset(clip.asset) {
+          add(L("在访达中显示"), #selector(revealFile(_:)))
+          menu.items.last?.representedObject = media.path
+          if clip.kind == .video && media.audio && clip.volume > 0 && editor.selectedIDs.count == 1 {
+            add(L("分离音频"), #selector(detachSound))
+          }
+        }
         menu.addItem(.separator())
         add(L("复制属性"), #selector(copyProperties(_:)))
         menu.items.last?.representedObject = clip.id
@@ -230,6 +257,26 @@ struct ClipLane: NSViewRepresentable {
         }
       }
       return menu
+    }
+    @objc private func pasteAt(_ item: NSMenuItem) {
+      guard let frame = item.representedObject as? Int else { return }
+      editor?.seek(frame)
+      editor?.pasteClips()
+    }
+    @objc private func closeGap(_ item: NSMenuItem) {
+      guard let frame = item.representedObject as? Int else { return }
+      editor?.seek(frame)
+      editor?.closeGaps(all: false)
+    }
+    @objc private func duplicate() { editor?.duplicateClips() }
+    @objc private func selectTime() { editor?.selectClipTime() }
+    @objc private func trimStart() { editor?.trimToPlayhead(start: true) }
+    @objc private func trimEnd() { editor?.trimToPlayhead(start: false) }
+    @objc private func detachSound() { editor?.detach() }
+    @objc private func revealFile(_ item: NSMenuItem) {
+      if let file = item.representedObject as? String {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
+      }
     }
     @objc private func cutClips() { editor?.cutClips() }
     @objc private func copyClips() { editor?.copyClips() }
@@ -257,6 +304,7 @@ struct ClipLane: NSViewRepresentable {
       delta = 0
       edge = 0
       blankPress = false
+      e.clearTimeSelection()
       let flags = event.modifierFlags.intersection([.command, .shift])
       let modified = !flags.isEmpty
       guard let c = d.pieces.last(where: { rect($0.clip, d).contains(point) })?.clip else {
@@ -281,7 +329,7 @@ struct ClipLane: NSViewRepresentable {
       let moving = edge == 0 ? e.selectedClips : [c]
       movesSelection = edge == 0 && moving.count > 1
       let ids = Set(moving.map(\.id))
-      var targets = [0, e.transport.frame]
+      var targets = [0, e.transport.frame] + e.p.timelineMarkers.map(\.frame)
       for other in e.p.clips where !ids.contains(other.id) { targets += [other.start, other.end] }
       var anchors = edge == 0 ? [c.start, c.end] : [edge < 0 ? c.start : c.end]
       if movesSelection {
@@ -298,7 +346,8 @@ struct ClipLane: NSViewRepresentable {
       guard let snap, let d = layoutData else { return }
       let dx = convert(event.locationInWindow, from: nil).x - origin
       guard abs(dx) >= 2 || delta != 0 else { return }
-      let placement = snap.placement(for: dx / d.per, per: d.per)
+      let placement = snap.placement(for: dx / d.per, per: d.per,
+        snapping: editor?.snapping == true && !event.modifierFlags.contains(.option))
       showAlignment?(placement.guide)
       let next = Double(placement.shift) * d.per
       guard next != delta else { return }
@@ -334,7 +383,8 @@ struct ClipLane: NSViewRepresentable {
         e.seek(bound(Int((d.first + origin / d.per).rounded()), c.start, c.end - 1))
         return
       }
-      e.move(c, by: snap.placement(for: dx / d.per, per: d.per).shift, edge: edge)
+      e.move(c, by: snap.placement(for: dx / d.per, per: d.per,
+        snapping: editor?.snapping == true && !event.modifierFlags.contains(.option)).shift, edge: edge)
     }
   }
 }

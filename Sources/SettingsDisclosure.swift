@@ -9,12 +9,15 @@ struct SettingsDisclosureStyle: DisclosureGroupStyle {
         HStack(spacing: 7) {
           Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(UI.muted)
+            .foregroundStyle(configuration.isExpanded ? UI.accent : UI.muted)
             .frame(width: 12)
             .accessibilityHidden(true)
           configuration.label
         }
-        .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+        .background(configuration.isExpanded ? UI.accent.opacity(0.10) : UI.deep.opacity(0.40),
+                    in: RoundedRectangle(cornerRadius: 6))
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)

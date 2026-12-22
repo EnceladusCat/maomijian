@@ -51,7 +51,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
     }
     monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self, self.window.isKeyWindow, NSApp.modalWindow == nil,
-        !(self.window.firstResponder is NSTextView),
+        self.window.attachedSheet == nil, self.textEditor == nil,
         event.modifierFlags.intersection([.command, .option, .control]).isEmpty
       else { return event }
       switch event.keyCode {
@@ -69,8 +69,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
           self.e.cropID = nil
           return nil
         }
-        guard self.e.regionTool != nil else { return event }
-        self.e.regionTool = nil
+        if self.e.regionTool != nil { self.e.regionTool = nil }
+        else { self.e.clearSelection() }
+      case 115: self.e.navigate(to: 0)
+      case 119: self.e.navigate(to: self.e.timelineDuration)
+      case 125, 126:
+        guard !self.e.libraryFocus, !event.modifierFlags.contains(.shift) else { return event }
+        self.e.jump(forward: event.keyCode == 125)
       case 49:
         guard !event.modifierFlags.contains(.shift), self.window.attachedSheet == nil else { return event }
         if !event.isARepeat { self.togglePlayback() }
@@ -78,9 +83,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
         if self.e.libraryFocus && self.e.toolTab == .media { return event }
         if event.modifierFlags.contains(.shift) { self.e.ripple() } else { self.e.remove() }
       case 123:
-        self.e.seek(self.e.transport.frame - (event.modifierFlags.contains(.shift) ? 30 : 1))
+        self.e.navigate(to: self.e.transport.frame - (event.modifierFlags.contains(.shift) ? 30 : 1))
       case 124:
-        self.e.seek(self.e.transport.frame + (event.modifierFlags.contains(.shift) ? 30 : 1))
+        self.e.navigate(to: self.e.transport.frame + (event.modifierFlags.contains(.shift) ? 30 : 1))
       default: return event
       }
       return nil
@@ -219,6 +224,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
     add(edit, L("批量切割…"), #selector(batchCut), "b", shift: true, target: self)
     add(edit, L("编组"), #selector(groupClips), "g", target: self)
     add(edit, L("取消编组"), #selector(ungroupClips), "g", shift: true, target: self)
+    configureTimelineMenu(menu(L("时间线")))
     let win = menu(L("窗口"))
     add(win, L("最小化"), #selector(NSWindow.performMiniaturize(_:)), "m")
     add(win, L("缩放"), #selector(NSWindow.performZoom(_:)))
@@ -286,8 +292,97 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
     })
     window.beginSheet(sheet) { _ in sheet.contentView = nil }
   }
-  @objc func undoEdit() { e.undo() }
-  @objc func redoEdit() { e.redo() }
+  private struct TimelineCommand {
+    let enabled: (Editor) -> Bool
+    let perform: (Editor) -> Void
+  }
+
+  private func configureTimelineMenu(_ menu: NSMenu) {
+    typealias Flags = NSEvent.ModifierFlags
+    var section = menu
+    func item(_ title: String, _ key: String = "", _ flags: Flags = .command,
+              when enabled: @escaping (Editor) -> Bool = { _ in true },
+              _ perform: @escaping (Editor) -> Void) {
+      let entry = NSMenuItem(title: title, action: #selector(runTimelineCommand(_:)), keyEquivalent: key)
+      entry.target = self
+      entry.keyEquivalentModifierMask = flags
+      entry.representedObject = TimelineCommand(enabled: enabled, perform: perform)
+      section.addItem(entry)
+    }
+    let hasClips: (Editor) -> Bool = { !$0.libraryFocus && !$0.selectedIDs.isEmpty }
+    let hasSelection: (Editor) -> Bool = { $0.canCopyClips }
+    item(L("在播放头分割"), "t") { $0.split() }
+    item(L("分割所有轨道"), "t", [.command, .shift]) { $0.splitAtPlayhead(all: true) }
+    item(L("修剪开头至播放头"), "[", .option, when: hasClips) { $0.trimToPlayhead(start: true) }
+    item(L("修剪结尾至播放头"), "]", .option, when: hasClips) { $0.trimToPlayhead(start: false) }
+    item(L("片段左移一帧"), "\u{f702}", when: hasClips) { $0.nudgeClips(-1) }
+    item(L("片段右移一帧"), "\u{f703}", when: hasClips) { $0.nudgeClips(1) }
+    item(L("创建副本"), "d", when: hasClips) { $0.duplicateClips() }
+    item(L("复制属性"), "c", [.command, .option], when: hasClips) {
+      if let id = $0.selected { $0.copyProperties(from: id) }
+    }
+    item(L("粘贴属性"), "v", [.command, .option], when: { hasClips($0) && $0.hasCopiedProperties }) { $0.pasteProperties() }
+    menu.addItem(.separator())
+    item(L("设置入点"), "i", []) { $0.markTime(start: true) }
+    item(L("设置出点"), "o", []) { $0.markTime(start: false) }
+    item(L("选取片段所在时段"), when: hasClips) { $0.selectClipTime() }
+    item(L("选择播放头之后的片段"), "a", [.command, .option]) { $0.selectFollowing() }
+    item(L("取消选择"), "a", [.command, .shift]) { $0.clearSelection() }
+    item(L("删除并合拢所有轨道"), "\u{8}", when: hasSelection) { $0.ripple() }
+    item(L("合拢当前空档")) { $0.closeGaps(all: false) }
+    item(L("合拢所有空档")) { $0.closeGaps(all: true) }
+    menu.addItem(.separator())
+    item(L("添加或移除标记"), "m", []) { $0.toggleMarker() }
+    item(L("上一标记"), ",", [.control, .shift]) { $0.jump(forward: false, markersOnly: true) }
+    item(L("下一标记"), ".", [.control, .shift]) { $0.jump(forward: true, markersOnly: true) }
+    item(L("上一剪辑点"), ",", .control) { $0.jump(forward: false) }
+    item(L("下一剪辑点"), ".", .control) { $0.jump(forward: true) }
+    item(L("跳转到时间"), "j") { $0.goToTime() }
+    menu.addItem(.separator())
+    let canvas = NSMenuItem(title: L("画布对齐与微调"), action: nil, keyEquivalent: "")
+    section = NSMenu(title: canvas.title)
+    menu.addItem(canvas)
+    canvas.submenu = section
+    item(L("画布居中"), when: hasClips) { $0.adjustCanvas(.center) }
+    item(L("水平居中"), when: hasClips) { $0.adjustCanvas(.centerX) }
+    item(L("垂直居中"), when: hasClips) { $0.adjustCanvas(.centerY) }
+    let directions: [(String, String, Double, Double)] = [
+      (L("画面左移"), "\u{f702}", -1, 0), (L("画面右移"), "\u{f703}", 1, 0),
+      (L("画面上移"), "\u{f700}", 0, -1), (L("画面下移"), "\u{f701}", 0, 1)
+    ]
+    for (name, key, dx, dy) in directions {
+      for step in [1.0, 10.0] {
+        let flags: Flags = step == 1 ? .option : [.option, .shift]
+        item(name + " \(Int(step)) px", key, flags, when: hasClips) {
+          $0.adjustCanvas(.nudge(CGSize(width: dx * step, height: dy * step)))
+        }
+      }
+    }
+    menu.addItem(.separator())
+    section = menu
+    item(L("切换吸附"), "s", [.option, .command]) { $0.snapping.toggle() }
+    item(L("放大时间线"), "=") { $0.zoomRequest.send(.closer) }
+    item(L("缩小时间线"), "-") { $0.zoomRequest.send(.wider) }
+    item(L("适应整个工程"), "0") { $0.zoomRequest.send(.fit) }
+    item(L("放大至选区"), "9", when: hasSelection) { $0.zoomRequest.send(.selection) }
+  }
+  private var timelineActive: Bool {
+    window.isKeyWindow && window.attachedSheet == nil && NSApp.modalWindow == nil && textEditor == nil
+  }
+  @objc private func runTimelineCommand(_ item: NSMenuItem) {
+    guard timelineActive, let command = item.representedObject as? TimelineCommand,
+          command.enabled(e), NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat != true
+    else { return }
+    command.perform(e)
+  }
+  @objc func undoEdit() {
+    if let textEditor { textEditor.undoManager?.undo() }
+    else if timelineActive { e.undo() }
+  }
+  @objc func redoEdit() {
+    if let textEditor { textEditor.undoManager?.redo() }
+    else if timelineActive { e.redo() }
+  }
   @objc func togglePlayback() { e.play() }
   private var textEditor: NSText? { NSApp.keyWindow?.firstResponder as? NSText }
   @objc func cutSelection(_ sender: Any?) {
@@ -304,6 +399,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
   }
   func validateMenuItem(_ item: NSMenuItem) -> Bool {
     switch item.action {
+    case #selector(runTimelineCommand(_:)):
+      guard timelineActive, let command = item.representedObject as? TimelineCommand else { return false }
+      return command.enabled(e)
+    case #selector(split), #selector(batchCut), #selector(groupClips), #selector(ungroupClips):
+      return timelineActive
+    case #selector(undoEdit): return textEditor?.undoManager?.canUndo ?? timelineActive
+    case #selector(redoEdit): return textEditor?.undoManager?.canRedo ?? timelineActive
     case #selector(pauseScreenRecording), #selector(stopScreenRecording): return screenRecorder.canPause
     case #selector(togglePlayback): return window.isKeyWindow && window.attachedSheet == nil && e.p.duration > 0
     case #selector(render), #selector(frameOut): return e.progress == nil && e.p.duration > 0
@@ -336,6 +438,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
 }
 do {
   let args = CommandLine.arguments
+  if args.count == 2, args[1] == ExportEstimate.argument {
+    try ExportEstimate.runWorker()
+    exit(0)
+  }
   if args.count >= 4, args[1] == "--render" {
     let project = try Project.read(from: URL(fileURLWithPath: args[2]))
     let resolution = args.count > 4 ? Int(args[4]) ?? 1080 : 1080

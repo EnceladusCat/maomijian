@@ -22,7 +22,12 @@ private final class RecordingPanel: NSPanel {
 final class ScreenRecorder: NSObject, ObservableObject, NSMenuDelegate {
   enum Phase { case idle, setup, starting, recording, paused, finishing }
   @Published private(set) var phase = Phase.idle
-  @Published fileprivate var area = RecordingArea.display { didSet { updateRegionMode() } }
+  @Published fileprivate var area = RecordingArea.display {
+    didSet {
+      UserDefaults.standard.set(area == .region, forKey: "editor.recording.useRegion")
+      updateRegionMode()
+    }
+  }
   @Published fileprivate var screenID: CGDirectDisplayID = 0 { didSet { if oldValue != screenID { showSelection() } } }
   @Published fileprivate var sound = RecordingSound.none {
     didSet { UserDefaults.standard.set(sound.rawValue, forKey: "editor.recording.sound") }
@@ -59,6 +64,7 @@ final class ScreenRecorder: NSObject, ObservableObject, NSMenuDelegate {
     folder = defaults.string(forKey: "editor.recording.folder").map { URL(fileURLWithPath: $0, isDirectory: true) }
       ?? home.appendingPathComponent("毛咪剪录屏", isDirectory: true)
     super.init()
+    area = defaults.bool(forKey: "editor.recording.useRegion") ? .region : .display
     showTimer = defaults.object(forKey: "editor.recording.showTimer") as? Bool ?? true
     if let value = defaults.string(forKey: "editor.recording.sound").flatMap(RecordingSound.init(rawValue:)),
       RecordingSound.available.contains(value) { sound = value }
@@ -112,7 +118,11 @@ final class ScreenRecorder: NSObject, ObservableObject, NSMenuDelegate {
     guard phase == .setup, let toolbar,
       let screen = NSScreen.screens.first(where: { $0.captureID == screenID }) else { return }
     selection?.orderOut(nil)
-    let region = RecordingRegionView(size: screen.frame.size)
+    let display = CGDisplayCreateUUIDFromDisplayID(screenID).map {
+      CFUUIDCreateString(nil, $0.takeRetainedValue()) as String
+    } ?? String(screenID)
+    let region = RecordingRegionView(size: screen.frame.size,
+      memory: RecordingRegionMemory(display: display))
     let overlay = makePanel(size: screen.frame.size, nonactivating: true)
     overlay.title = L("录屏范围")
     overlay.hasShadow = false

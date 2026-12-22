@@ -1,5 +1,32 @@
 import AppKit
 
+/// Store display-local fractions in preferences. Display IDs may change on reconnect.
+struct RecordingRegionMemory {
+  let display: String
+  var defaults: UserDefaults = .standard
+  private var key: String { "editor.recording.region.v1." + display }
+
+  func save(_ rect: CGRect, in size: CGSize) {
+    guard size.width > 0, size.height > 0, !rect.isEmpty,
+      CGRect(origin: .zero, size: size).contains(rect) else { return }
+    let unit = CGRect(x: rect.minX / size.width, y: rect.minY / size.height,
+      width: rect.width / size.width, height: rect.height / size.height)
+    if let data = try? JSONEncoder().encode(unit) { defaults.set(data, forKey: key) }
+  }
+
+  func restore(in size: CGSize) -> CGRect? {
+    guard let data = defaults.data(forKey: key),
+      let unit = try? JSONDecoder().decode(CGRect.self, from: data),
+      unit.size.width > 0, unit.size.height > 0, unit.minX >= 0, unit.minY >= 0,
+      unit.maxX <= 1.000001, unit.maxY <= 1.000001 else { return nil }
+    let width = min(size.width, max(64, (unit.width * size.width).rounded()))
+    let height = min(size.height, max(64, (unit.height * size.height).rounded()))
+    return CGRect(x: min((unit.minX * size.width).rounded(), size.width - width),
+      y: min((unit.minY * size.height).rounded(), size.height - height),
+      width: width, height: height)
+  }
+}
+
 /// Coordinates are local to the selected display, with the origin at its upper left.
 struct RecordingRegion {
   private let screen: CGRect
@@ -16,9 +43,9 @@ struct RecordingRegion {
     case move, create, resize(x: Int, y: Int)
   }
 
-  init(size: CGSize) {
+  init(size: CGSize, memory: RecordingRegionMemory? = nil) {
     screen = CGRect(origin: .zero, size: size)
-    rect = screen.insetBy(dx: size.width * 0.15, dy: size.height * 0.15).integral
+    rect = memory?.restore(in: size) ?? screen.insetBy(dx: size.width * 0.15, dy: size.height * 0.15).integral
   }
 
   var handles: [CGPoint] {
@@ -79,8 +106,12 @@ final class RecordingRegionView: NSView {
     }
   }
 
-  init(size: CGSize) {
-    region = RecordingRegion(size: size)
+  private let memory: RecordingRegionMemory
+  private var original: CGRect?
+
+  init(size: CGSize, memory: RecordingRegionMemory) {
+    self.memory = memory
+    region = RecordingRegion(size: size, memory: memory)
     super.init(frame: CGRect(origin: .zero, size: size))
     setAccessibilityLabel(L("拖动框选录屏区域"))
   }
@@ -114,6 +145,7 @@ final class RecordingRegionView: NSView {
 
   override func mouseDown(with event: NSEvent) {
     guard useRegion else { return }
+    original = region.rect
     region.begin(at: convert(event.locationInWindow, from: nil))
   }
 
@@ -131,5 +163,9 @@ final class RecordingRegionView: NSView {
     // AppKit may coalesce the last few drag events before the release.
     updateDrag(with: event)
     region.end()
+    if useRegion, let original, original != region.rect {
+      memory.save(region.rect, in: bounds.size)
+    }
+    original = nil
   }
 }

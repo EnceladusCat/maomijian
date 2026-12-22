@@ -50,12 +50,12 @@ struct MediaHandles: View {
                                         mediaSize: CGSize(width: aspect, height: 1), style: nil, audioLevel: audioLevel)
                 move = CanvasMove(item: item, canvas: canvas, neighbors: editor.canvasObjects(at: frame, size: canvas))
               }
-              guard let result = move?.translated(by: value.translation) else { return }
+              guard let result = move?.translated(by: value.translation, snapping: editor.snapCanvas) else { return }
               xGuide = result.x
               yGuide = result.y
               update(result.clip)
             }.onEnded { value in
-              if let result = move?.translated(by: value.translation) { editor.commitCanvas(result.clip) }
+              if let result = move?.translated(by: value.translation, snapping: editor.snapCanvas) { editor.commitCanvas(result.clip) }
               resetMove()
             })
       ForEach(0..<(cropping ? 8 : 4), id: \.self) { index in

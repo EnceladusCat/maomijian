@@ -33,6 +33,15 @@ struct CaptionPanel: View {
   private enum Page: String, CaseIterable {
     case generate = "生成", review = "校对", voiceover = "配音", style = "样式"
 
+    var compactName: String {
+      switch self {
+      case .generate: return L("自动")
+      case .review: return L("校对")
+      case .voiceover: return AppLanguage.current == .english ? L("配音页") : L("配音")
+      case .style: return L("样式")
+      }
+    }
+
     var icon: String {
       switch self {
       case .generate: return "waveform"
@@ -118,7 +127,7 @@ struct CaptionPanel: View {
     VStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 12) {
         HStack(alignment: .firstTextBaseline) {
-          Text(L("字幕")).font(.system(size: 15, weight: .semibold))
+          PanelTitle(name: L("字幕"), icon: "captions.bubble", tint: UI.buttonTint)
           Spacer()
           if !captions.isEmpty {
             Text(L("\(captions.count) 条")).font(.caption.monospacedDigit()).foregroundStyle(UI.color(.caption))
@@ -137,11 +146,14 @@ struct CaptionPanel: View {
                     selected ? tab.tint : tab.tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 8)
                   )
                   .accessibilityHidden(true)
-                Text(LKey(tab.rawValue)).font(.system(size: 11, weight: selected ? .semibold : .medium))
+                ViewThatFits(in: .horizontal) {
+                  Text(LKey(tab.rawValue)).fixedSize()
+                  Text(tab.compactName).lineLimit(1).minimumScaleFactor(0.82)
+                }.font(.system(size: 11, weight: selected ? .semibold : .medium))
                   .foregroundStyle(selected ? tab.tint : UI.muted)
               }
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(LKey(tab.rawValue))
+            }.buttonStyle(.plain).help(LKey(tab.rawValue)).accessibilityLabel(LKey(tab.rawValue))
               .accessibilityAddTraits(selected ? .isSelected : [])
           }
         }
@@ -173,6 +185,13 @@ struct CaptionPanel: View {
           }
         }
       }
+      .task(id: language) {
+        // Ignore quick tab switches. Only warm an installed language model.
+        do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+        guard !Task.isCancelled else { return }
+        e.prepareCaptionModel(language: language)
+      }
+      .onDisappear { automatic.discardPreparation() }
       choice(L("音频"), value: selection ? L("所选片段") : L("时间线混音")) {
         Button(L("时间线混音")) { selection = false }
         Button(L("所选片段")) { selection = true }

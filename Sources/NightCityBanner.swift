@@ -202,9 +202,9 @@ private struct NightCityArt {
       .init(292, 16, 19, 0x303550), .init(311, 24, 21, 0x292e46)
     ]
     background = Self.raster(width, height) { g in
-      Self.rect(g, 0, 0, width, height, 0x202638)
-      Self.rect(g, 0, 8, width, 24, 0x252a42)
-      Self.rect(g, 0, 16, width, 16, 0x302e49)
+      Self.rect(g, 0, 0, width, height, 0x151932)
+      Self.rect(g, 0, 8, width, 24, 0x28284e)
+      Self.rect(g, 0, 16, width, 16, 0x5c4079)
       Self.rect(g, 32, 14, 56, 1, 0x34334f)
       Self.rect(g, 219, 11, 34, 1, 0x2d354f)
       Self.rect(g, 235, 12, 50, 1, 0x303652)
@@ -215,8 +215,8 @@ private struct NightCityArt {
       }
       // An asymmetric stepped moon, partially lit along the left edge.
       Self.rect(g, 281, 4, 5, 1, 0x938cbd)
-      Self.rect(g, 280, 5, 7, 6, 0xa79dd2)
-      Self.rect(g, 279, 6, 9, 4, 0xb2a6d9)
+      Self.rect(g, 280, 5, 7, 6, 0xffc994)
+      Self.rect(g, 279, 6, 9, 4, 0xffdeaa)
       Self.rect(g, 281, 11, 5, 1, 0x7f7aaf)
       Self.rect(g, 284, 5, 3, 1, 0x6d6c99)
       Self.rect(g, 285, 6, 3, 3, 0x6d6c99)
@@ -291,7 +291,7 @@ private struct NightCityArt {
     rect(g, b.x, b.roof, b.width, 28 - b.roof, b.tone)
     rect(g, b.x + 1, b.roof - 1, max(2, b.width - 3), 1, 0x414a6a)
     rect(g, b.x + b.width - 3, b.roof, 3, 28 - b.roof, 0x252d48)
-    let windows: [UInt32] = [0x4c5474, 0x9d829c, 0xd5a677, 0x6ba0ad, 0x56668a, 0x69728b]
+    let windows: [UInt32] = [0x4c5474, 0xe48bb4, 0xffc274, 0x63d7cc, 0x56668a, 0x787db4]
     for y in stride(from: b.roof + 3, to: 27, by: 3) {
       for x in stride(from: b.x + 2, to: b.x + b.width - 4, by: 4) {
         let index = (b.x + (x - b.x) * 3 + y * 5) % windows.count
@@ -318,5 +318,40 @@ private struct NightCityArt {
       red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
       blue: CGFloat(rgb & 255) / 255, alpha: 1)
     g.fill(CGRect(x: x, y: y, width: w, height: h))
+  }
+}
+
+/// Only the untouched project gets scenery. Never place art over a custom canvas.
+struct EmptySkyline: View {
+  var body: some View {
+    GeometryReader { geo in
+      let width = max(geo.size.width, 495)
+      let city = NightCityArt.shared
+      ZStack(alignment: .bottom) {
+        LinearGradient(colors: [UI.deep, Color(red: 0.145, green: 0.15, blue: 0.285),
+                                Color(red: 0.36, green: 0.25, blue: 0.475)],
+                       startPoint: .top, endPoint: .bottom)
+        SwiftUI.Canvas { c, size in
+          // Deterministic pixel stars stay still while resizing the window.
+          for i in 0..<90 {
+            let x = (137 * i + 19 * i * i) % 1171
+            let y = (73 * i + 3 * i * i) % 521
+            let p = Path(CGRect(x: x, y: y, width: 2, height: 2))
+            c.fill(p, with: .color(i.isMultiple(of: 3) ? UI.mint.opacity(0.46) : UI.accent.opacity(0.52)))
+          }
+        }
+        ZStack {
+          if let background = city.background {
+            Image(decorative: background, scale: 1).resizable().interpolation(.none)
+          }
+          if let foreground = city.foreground {
+            Image(decorative: foreground, scale: 1).resizable().interpolation(.none)
+          }
+        }.frame(width: width, height: width * 32 / 360)
+          .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                       .init(color: .white, location: 0.54)],
+                               startPoint: .top, endPoint: .bottom))
+      }.frame(width: geo.size.width, height: geo.size.height).clipped()
+    }
   }
 }

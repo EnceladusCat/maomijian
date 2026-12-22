@@ -140,20 +140,27 @@ final class Editor: ObservableObject {
   private var lastScrubTick: CFTimeInterval?
   private var scrubRefresh: DispatchWorkItem?
   private var scrubVelocity = 0.0
+  @Published var timeSelection = TimelineSelection()
+  @Published var snapping = true
+  @Published var loopSelection = false
+  let zoomRequest = PassthroughSubject<TimelineZoom, Never>()
+  let revealFrame = PassthroughSubject<Int, Never>()
   @Published var selectedIDs: [UUID] = [] {
     didSet {
+      if !selectedIDs.isEmpty { clearTimeSelection() }
       if let canvasSelection, selectedIDs != [canvasSelection] { self.canvasSelection = nil }
       if pathDrawingID != nil, selectedIDs != motionPathSelection { cancelPathDrawing() }
       if let pick = backgroundColorPick, selectedIDs != [pick.clipID] { cancelBackgroundColorPick() }
     }
   }
   @Published var libraryIDs: [UUID] = []
-  var libraryFocus = false
+  var libraryFocus = false { didSet { if libraryFocus { clearTimeSelection() } } }
   private var canvasSelection: UUID?
   private var timelineAnchor: UUID?, libraryAnchor: UUID?
   var selected: UUID? {
     get { selectedIDs.last }
     set {
+      clearTimeSelection()
       canvasSelection = nil
       deselectTransition()
       libraryFocus = false
@@ -173,7 +180,7 @@ final class Editor: ObservableObject {
     canvasSelection = id
     if selectedIDs != [id] { selectedIDs = [id] }
   }
-  var canCopyClips: Bool { !libraryFocus && selectedTransition == nil && !selectedIDs.isEmpty }
+  var canCopyClips: Bool { !libraryFocus && selectedTransition == nil && (!selectedIDs.isEmpty || timeSelection.range != nil) }
   var canPasteClips: Bool {
     NSPasteboard.general.availableType(from: [Self.timelineClipboardType]) != nil
   }
@@ -188,7 +195,7 @@ final class Editor: ObservableObject {
   }
   @discardableResult func copyClips() -> Bool {
     guard canCopyClips else { return false }
-    let payload = TimelineClipboard(project: p, selection: selectedIDs)
+    let payload = timeSelection.range.map { p.clipboard(for: $0) } ?? TimelineClipboard(project: p, selection: selectedIDs)
     guard !payload.clips.isEmpty, let data = try? JSONEncoder().encode(payload) else { return false }
     let clipboard = NSPasteboard.general
     let item = NSPasteboardItem()
@@ -203,11 +210,14 @@ final class Editor: ObservableObject {
   }
   func pasteClips() {
     guard let data = NSPasteboard.general.data(forType: Self.timelineClipboardType) else { return }
-    let start = transport.frame
+    do {
+      try paste(JSONDecoder().decode(TimelineClipboard.self, from: data), at: transport.frame)
+    } catch { self.error = error.localizedDescription }
+  }
+  func paste(_ payload: TimelineClipboard, at start: Int) {
     var next = p
     let existingAssets = Set(p.assets.map(\.id))
     do {
-      let payload = try JSONDecoder().decode(TimelineClipboard.self, from: data)
       let pasted = try payload.paste(into: &next, at: start)
       guard !pasted.isEmpty else { return }
       change { $0 = next }
@@ -391,7 +401,7 @@ final class Editor: ObservableObject {
       guard let self, self.transport.playing, !self.playWhenReady, self.exactSeek == nil,
         let f = playbackFrame(self.player.currentTime()) else { return }
       if let end = self.auditionEnd, f >= end {
-        self.seek(end)
+        self.finishAudition(end)
         return
       }
       let next = bound(f, 0, self.timelineDuration)
@@ -409,6 +419,7 @@ final class Editor: ObservableObject {
       guard self.exactSeek == nil, self.transport.playing,
         (playbackFrame(self.player.currentTime()) ?? self.timelineDuration) >= self.timelineDuration - 1
       else { return }
+      if let end = self.auditionEnd { self.finishAudition(end); return }
       self.pause()
       self.transport.frame = self.timelineDuration
     }
@@ -718,6 +729,16 @@ final class Editor: ObservableObject {
     player.play()
   }
 
+  func clearTimeSelection() {
+    guard timeSelection != TimelineSelection() else { return }
+    if let span = timeSelection.range, auditionEnd == span.upperBound { auditionEnd = nil }
+    timeSelection = TimelineSelection()
+  }
+  private func finishAudition(_ end: Int) {
+    if loopSelection, let range = timeSelection.range, range.upperBound == end {
+      previewRange(range)
+    } else { seek(end) }
+  }
   func play() {
     captionVoiceover.audition.stop()
     cancelBackgroundColorPick()
@@ -728,8 +749,12 @@ final class Editor: ObservableObject {
       pause()
       return
     }
-    guard p.duration > 0 else { return }
-    if transport.frame >= p.duration { seek(0) }
+    guard timelineDuration > 0 else { return }
+    if auditionEnd == nil, let range = timeSelection.range {
+      if !range.contains(transport.frame) { seek(range.lowerBound) }
+      auditionEnd = range.upperBound
+    }
+    if transport.frame >= timelineDuration { seek(0) }
     if !busy {
       guard player.currentItem != nil else { return }
       if retryFailedPreview() || (exactSeek == nil &&
@@ -775,6 +800,7 @@ final class Editor: ObservableObject {
       || next.background != p.background || next.captionStyle != p.captionStyle
       || next.trackOrder != p.trackOrder || !next.hasSameTimelineMedia(as: p)
     if refreshPreview {
+      clearTimeSelection()
       cancelBackgroundColorPick()
       cancelPathDrawing()
       pause()
@@ -1385,19 +1411,22 @@ final class Editor: ObservableObject {
       })
     window.beginSheet(sheet) { _ in sheet.contentView = nil }
   }
-  func split() {
+  func split() { splitAtPlayhead(all: selectedIDs.isEmpty) }
+  func splitAtPlayhead(all: Bool) {
     let f = transport.frame
-    let ids = selectedClips.filter { $0.start < f && f < $0.end }.map(\.id)
+    let ids = (all ? p.clips : selectedClips).filter { $0.start < f && f < $0.end }.map(\.id)
     guard !ids.isEmpty else {
       status = L("请把播放头移到所选片段的中间")
       return
     }
-    var pieces: [UUID] = selectedIDs.filter { !ids.contains($0) }
+    let cutting = Set(ids)
+    var pieces: [UUID] = selectedIDs.filter { !cutting.contains($0) }
     change { project in pieces += ids.compactMap { project.cut($0, at: f) } }
     selectedIDs = p.expandingGroups(pieces)
     timelineAnchor = pieces.last
   }
   func remove() {
+    if let span = timeSelection.range { deleteTime(span, ripple: false); return }
     if let selectedTransition {
       editTransition(selectedTransition, frames: 0)
       return
@@ -1413,6 +1442,7 @@ final class Editor: ObservableObject {
     }
   }
   func ripple() {
+    if let span = timeSelection.range { deleteTime(span, ripple: true); return }
     let clips = selectedClips.sorted { $0.start < $1.start }
     guard let first = clips.first else { return }
     var ranges: [Range<Int>] = []
@@ -1560,6 +1590,7 @@ final class Editor: ObservableObject {
     if selectedTransition != nil { selectedTransition = nil }
   }
   func selectTransition(_ target: TransitionTarget) {
+    clearTimeSelection()
     pause()
     regionTool = nil
     if !selectedIDs.isEmpty { selected = nil }
@@ -1940,6 +1971,11 @@ final class Editor: ObservableObject {
     return (audio, offset)
   }
 
+  func prepareCaptionModel(language: CaptionLanguage) {
+    guard canExportAudio else { return }
+    automaticCaptions.prepare(language: language, terms: captionRecognitionTerms)
+  }
+
   private var captionRecognitionTerms: [String] {
     let terms = (p.captionTerms ?? "").split(whereSeparator: { ",，、;；\n".contains($0) })
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -2230,11 +2266,12 @@ final class Editor: ObservableObject {
     }
   }
 
-  func audioExport() {
+  func audioExport() { exportAudio(span: nil) }
+  func exportAudio(span: Range<Int>?) {
     guard canExportAudio, let window = exportWindow else { return }
     chooseExportDestination(on: window, ext: "m4a", type: .mpeg4Audio) { [weak self] destination in
       self?.startExport { task, project, report in
-        try task.runAudio(project, to: destination, progress: report)
+        try task.runAudio(project, to: destination, frames: span, progress: report)
         return [destination]
       }
     }
@@ -2395,13 +2432,14 @@ final class Editor: ObservableObject {
   }
   private var exportWindow: NSWindow? { progress == nil ? sheetWindow : nil }
 
-  func export() {
+  func export() { exportVideo(span: nil) }
+  func exportVideo(span: Range<Int>?) {
     guard p.duration > 0, let window = exportWindow else { return }
     pause()
     var initial = exportSettings
     if initial.short != exportShort { initial.customMbps = nil }
     initial.short = exportShort
-    let options = ExportOptions(settings: initial, project: p)
+    let options = ExportOptions(settings: initial, project: p, span: span)
     let sheet = NSPanel(
       contentRect: NSRect(x: 0, y: 0, width: 466, height: 286),
       styleMask: [.titled], backing: .buffered, defer: false)
@@ -2425,7 +2463,7 @@ final class Editor: ObservableObject {
         self.exportSettings = settings
         self.exportShort = settings.short
         self.startExport { task, project, report in
-          try task.run(project, to: destination, settings: settings, progress: report)
+          try task.run(project, to: destination, settings: settings, span: span, progress: report)
           return [destination]
         }
       }

@@ -10,7 +10,9 @@ struct NumberRow: View {
     NumberRowLayout {
       Text(label).font(.system(size: 12)).foregroundStyle(UI.muted)
       HStack(spacing: 5) {
-        NumericControl(row: self).frame(width: fieldWidth ?? (52 + CGFloat(min(precision, 3)) * 3), height: 21)
+        NumericControl(row: self).frame(width: fieldWidth ?? (52 + CGFloat(min(precision, 3)) * 3), height: 17)
+          .padding(.horizontal, 5).padding(.vertical, 3)
+          .background(UI.deep, in: RoundedRectangle(cornerRadius: 6))
         if !unit.isEmpty {
           Text(unit).font(.system(size: 12)).foregroundStyle(UI.muted)
         }
@@ -62,6 +64,11 @@ private struct NumericControl: NSViewRepresentable {
     override init(frame: NSRect) {
       super.init(frame: frame)
       alignment = .right
+      isBezeled = false
+      focusRingType = .exterior
+      backgroundColor = NSColor(UI.deep)
+      wantsLayer = true
+      layer?.cornerRadius = 5
       font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
       delegate = self
     }
@@ -108,7 +115,7 @@ struct InspectorHost: NSViewRepresentable {
   let editor: Editor
   func makeNSView(context: Context) -> NSView {
     let host = NSHostingView(
-      rootView: Inspector(e: editor).foregroundStyle(Color.white).preferredColorScheme(.dark))
+      rootView: Inspector(e: editor).tint(UI.accent).foregroundStyle(Color.white).preferredColorScheme(.dark))
     host.sizingOptions = []
     return host
   }
@@ -821,7 +828,14 @@ struct Inspector: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text(L("属性")).font(.headline).padding(.horizontal, 14).frame(height: 40)
+      HStack {
+        PanelTitle(name: L("属性"), icon: "slider.horizontal.3", tint: UI.accent)
+        Spacer()
+        if e.selectedIDs.count == 1, let clip = e.clip {
+          Text(tc(clip.length)).font(.caption.monospacedDigit()).foregroundStyle(UI.color(clip.kind))
+            .help(L("持续时间"))
+        }
+      }.padding(.horizontal, 14).frame(height: 40)
       Divider()
       ScrollView {
         VStack(alignment: .leading, spacing: 10) {
@@ -881,10 +895,25 @@ struct Inspector: View {
           } else if let current = e.clip, e.selectedIDs.count == 1 {
             details(current)
           } else {
-            Image(systemName: "slider.horizontal.3").font(.system(size: 22, weight: .light))
-              .foregroundStyle(UI.muted)
             Text(L("选择时间线上的片段")).fontWeight(.medium)
             Text(L("在这里调整时间、位置和效果。")).foregroundStyle(UI.muted).font(.caption)
+            Divider().padding(.vertical, 4)
+            SectionName(name: L("快速操作"))
+            ForEach([Kind.text, .arrow, .highlight, .zoom], id: \.self) { kind in
+              Button {
+                e.openTab(.annotations)
+                e.add(kind)
+              } label: {
+                HStack(spacing: 8) {
+                  Image(systemName: kind.icon).foregroundStyle(UI.color(kind)).frame(width: 17)
+                  Text(kind.title)
+                  Spacer()
+                  Image(systemName: kind.isRegion ? "viewfinder" : "plus")
+                    .font(.caption)
+                }.frame(height: 31)
+              }.buttonStyle(QuietButton())
+                .help(kind.isRegion ? L("在预览区拖出\(kind.title)范围") : L("在播放头添加\(kind.title)"))
+            }
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
           .fixedSize(horizontal: false, vertical: true).padding(14)
