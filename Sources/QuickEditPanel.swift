@@ -10,6 +10,8 @@ struct QuickEditPanel: View {
       VStack(spacing: 7) {
         PanelTitle(name: L("快剪"), icon: "bolt.fill", tint: UI.buttonTint)
           .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4)
+        SceneShelf(editor: editor)
+        item(.chapter, L("动态标题"), detail: L("渐变、扫光与双层标题")) { editor.addHeadline() }
         let inset = editor.pictureInsetSelection
         let active = selection?.pictureInset != nil
         let insetDetail = active ? L("已启用") : inset?.backdrop != nil ? L("仅重叠段，最后选口播")

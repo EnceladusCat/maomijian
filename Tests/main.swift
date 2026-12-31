@@ -1239,7 +1239,23 @@ precondition(rateCheck == rateProject)
 rateProject.deleteInterval(20, 40)
 _ = try rateProject.checked()
 precondition(rateProject.clips.last!.sourceEnd == 152)
-for invalid in [0.0, 0.09, 4.1, .infinity] {
+for kind in [Kind.audio, .video] {
+  var fast = Clip(kind: kind, asset: rateAsset.id, start: 7, length: 288, offset: 5)
+  for speed in [4.1, 8, 16, 32, 10000] {
+    try fast.retime(speed)
+    precondition(fast.rate == speed && fast.length == max(1, Int((288 / speed).rounded())))
+    precondition(fast.start == 7 && fast.sourceIn == 5 && fast.sourceEnd == 293)
+    var fastProject = Project()
+    fastProject.assets = [rateAsset]
+    fastProject.clips = [fast]
+    let restored = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(fastProject)).checked()
+    precondition(restored == fastProject)
+  }
+  try fast.retime(1)
+  precondition(fast.length == 288)
+}
+print("Passed uncapped audio and video speed, one-frame minimum and project round trip.")
+for invalid in [0.0, 0.09, .nan, .infinity] {
   do {
     try timed.retime(invalid)
     preconditionFailure("Invalid speed accepted")
@@ -4510,6 +4526,17 @@ if let input = ProcessInfo.processInfo.environment["MAOMI_RANGE_QA"] {
     precondition(!output.tracks(withMediaType: .audio).isEmpty)
     if url == movie { precondition(!output.tracks(withMediaType: .video).isEmpty) }
   }
+  for rate in [8, 16, 32] {
+    try p.clips[0].retime(Double(rate))
+    let fastURL = folder.appendingPathComponent("fast-\(rate).mp4")
+    try ExportJob().run(p, to: fastURL, settings: settings) { _ in }
+    let fastVideo = AVURLAsset(url: fastURL)
+    precondition(abs(fastVideo.duration.seconds - Double(p.duration) / Double(fps)) < 0.001)
+    precondition(!fastVideo.tracks(withMediaType: .video).isEmpty)
+    let fastTrack = fastVideo.tracks(withMediaType: .audio).first!
+    precondition(abs(fastTrack.timeRange.duration.seconds - fastVideo.duration.seconds) < 0.001)
+  }
+  print("Passed 8x, 16x and 32x MP4 exports with audio.")
   print("Passed nonzero-start MP4 and M4A selection exports and sample estimate.")
 }
 
@@ -4561,3 +4588,206 @@ do {
   }
   print("Passed action search, insertion, filters, transitions, timeline sizing and preview scrub targets.")
 }
+
+do {
+  let editor = Editor()
+  let movie = Media(path: "/trim.mov", frames: 150, video: true, audio: false)
+  var video = Clip(kind: .video, asset: movie.id, start: 50, length: 80)
+  video.setSource(30, 110)
+  try video.retime(2)
+  let timer = Clip.annotation(.timer, at: 20)
+  let untouched = Clip.annotation(.rectangle, at: 10)
+  editor.change {
+    $0.assets = [movie]
+    $0.clips = [video, timer, untouched]
+  }
+  let original = editor.p
+  editor.selectedIDs = [timer.id, video.id]
+  precondition(editor.dragRange(for: timer, edge: 1) == -39...20)
+  editor.move(timer, by: 100, edge: 1)
+  precondition(editor.p.clips.map(\.length) == [60, 320, untouched.length])
+  precondition(editor.p.clips[0].sourceEnd == 150 && editor.selectedIDs.count == 2)
+  editor.undo()
+  precondition(editor.p == original)
+  editor.selectedIDs = [timer.id, video.id]
+  editor.move(video, by: 12, edge: -1)
+  precondition(editor.p.clips.map(\.end) == original.clips.map(\.end))
+  precondition(editor.p.clips[0].sourceIn == 54 && editor.p.clips[1].timerPhase == 12)
+  editor.move(editor.p.clips[1], by: -100, edge: -1)
+  precondition(editor.p.clips[0].sourceIn == 0 && editor.p.clips[1].start == 5)
+  editor.move(editor.p.clips[0], by: -100, edge: 1)
+  precondition(editor.p.clips[0].length == 1 && editor.p.clips[2] == untouched)
+}
+print("Passed selection edge trims, shared source limits, timing and atomic undo.")
+
+do {
+  let canvas = CGSize(width: 1000, height: 600)
+  func object(_ clip: Clip) -> CanvasObject {
+    CanvasObject(clip: clip, frame: 0, canvas: canvas, mediaSize: nil, style: nil)
+  }
+  func corner(_ item: CanvasObject) -> CGPoint {
+    item.path.boundingBoxOfPath.origin.applying(item.transform)
+  }
+  for kind in [Kind.arrow, .rectangle, .ellipse, .highlight, .zoom, .timer, .text] {
+    var clip = Clip.annotation(kind, at: 0)
+    if kind.isRegion { clip.regionShape = .circle }
+    if kind == .text { clip.textAppearance = TextAppearance(size: 42, fixedSize: true) }
+    let before = object(clip)
+    let next = before.resizing(x: 1, y: 1, by: CGSize(width: 50, height: 40), canvas: canvas, locked: false)
+    let after = object(next)
+    precondition(after.bounds.width > before.bounds.width)
+    precondition(hypot(corner(before).x - corner(after).x, corner(before).y - corner(after).y) < 0.001)
+    if kind.isRegion { precondition(abs(after.bounds.width - after.bounds.height) < 0.001) }
+    if kind == .text { precondition(next.textAppearance!.size > 42) }
+    let editor = Editor()
+    editor.change { $0.clips = [clip] }
+    editor.commitCanvas(next)
+    precondition(editor.p.clips.first == next)
+    editor.undo()
+    precondition(editor.p.clips.first == clip)
+  }
+}
+print("Passed rotated artwork, type, circle handles and resize undo.")
+
+do {
+  // Exercise the lane's actual hit testing and selection guard, not just Editor.move.
+  for side in [-1, 1] {
+    let editor = Editor()
+    let clip = Clip.annotation(.rectangle, at: 30)
+    let other = Clip.annotation(.timer, at: 200)
+    editor.change { $0.clips = [clip, other] }
+    editor.selectedIDs = [clip.id, other.id]
+    editor.snapping = false
+    let lane = ClipLane.Surface(frame: NSRect(x: 0, y: 0, width: 600, height: 30))
+    lane.editor = editor
+    lane.layoutData = .init(pieces: [clip, other].map {
+      ClipLane.Piece(clip: $0, name: "", hasAudio: false, waveform: nil)
+    }, selection: Set(editor.selectedIDs), first: 0, per: 1, groupOffset: SelectionDrag())
+    var live = SelectionDrag()
+    lane.groupMove = { live = $0 }
+    func mouse(_ type: NSEvent.EventType, _ x: Int) -> NSEvent {
+      NSEvent.mouseEvent(with: type, location: CGPoint(x: CGFloat(x), y: 15),
+        modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1,
+        clickCount: 1, pressure: 1)!
+    }
+    let x = side < 0 ? clip.start + 3 : clip.end - 3
+    lane.mouseDown(with: mouse(.leftMouseDown, x))
+    lane.mouseDragged(with: mouse(.leftMouseDragged, x + 12))
+    precondition(live.edge == side && live.offset == 12)
+    lane.mouseUp(with: mouse(.leftMouseUp, x + 12))
+    precondition(live.offset == 0 && editor.selectedIDs.count == 2)
+    precondition(editor.p.clips.map(\.length) == [clip.length + side * 12, other.length + side * 12])
+  }
+}
+print("Passed multi-select edge hit tests, drag feedback and release on both sides.")
+
+do {
+  var a = Clip.annotation(.text, at: 13)
+  a.x = 0.7
+  a.y = 0.18
+  a.headline = Headline()
+  a.stages = StageMotion(entry: .pop, exit: .fade, loop: .float, delay: 9)
+  var b = Clip.annotation(.rectangle, at: 18)
+  b.x = 0.25
+  b.y = 0.35
+  let selection = [b.id,a.id]
+  precondition(StageOrder.horizontal.sorted([a,b],selection:selection).first == b)
+  precondition(StageOrder.vertical.sorted([a,b],selection:selection).first == a)
+  precondition(StageOrder.custom.sorted([a,b],selection:selection).first == b)
+  precondition(a.stagePose(18).alpha == 0 && a.stagePose(49).alpha == 1 && a.stagePose(a.end-1).alpha == 0)
+  for edge in StageEdge.allCases {
+    for length in [1,2,3,5,15,100] {
+      let stage = StageMotion(entry: edge, exit: edge, loop: .push)
+      for frame in 0..<length {
+        let pose = stage.pose(age: frame,length: length)
+        precondition(pose.scale > 0 && (0...1).contains(pose.alpha) && (0...1).contains(pose.reveal))
+      }
+    }
+  }
+  var project = Project()
+  a.groupID = UUID()
+  b.groupID = a.groupID
+  project.clips = [a,b]
+  let scene = SavedScene(name: "group",category: "test", project: project,selection:[a.id])
+  let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let store = SceneStore(folder: folder)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  try store.save(scene)
+  let restored = try store.list()[0].resolved()
+  var next = Project()
+  let first = try restored.paste(into: &next, at: 30)
+  let second = try restored.paste(into: &next, at: 150)
+  precondition(Set(first).isDisjoint(with: second) && next.clips.map(\.start) == [30,35,150,155])
+  precondition(next.clips[0].groupID == next.clips[1].groupID && next.clips[0].groupID != next.clips[2].groupID)
+  next.clips[0].text = "independent"
+  precondition(next.clips[2].text == a.text && next.clips[2].stages == a.stages && next.clips[2].headline == a.headline)
+  _ = try next.checked()
+  let blank = quickFrame(project,active:[],at:14)
+  let hidden = quickFrame(project,active:[a],at:14)
+  func data(_ g: CGContext) -> Data { Data(bytes:g.data!,count:g.bytesPerRow*g.height) }
+  precondition(data(blank) == data(hidden))
+  for style in Headline.Finish.allCases {
+    a.headline?.finish = style
+    project.clips = [a]
+    let output = quickFrame(project,active:[a],at:45)
+    precondition(data(blank) != data(output))
+  }
+}
+print("Passed stage timing, stagger ordering, scene persistence and independent copies, and all headline finishes.")
+
+do {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".SRT")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try "1\n00:00:01,000 --> 00:00:02,000\n测试\nTest\n\n2\n00:00:03,000 --> 00:00:04,000\n结束\nEnd\n".write(to: url, atomically: true, encoding: .utf8)
+  let original = try SRT.read(url)
+  let moved = try SRT.read(url, at: 60)
+  precondition(original.map(\.start) == [30, 90] && moved.map(\.start) == [90, 150])
+  precondition(moved[0].captionTranslation == "Test" && moved[1].length == 30)
+  precondition((try? SRT.read(url, at: maxFrames - 119)) == nil)
+  let editor = Editor()
+  editor.finishImport([], at: 60, subtitles: [.success(moved)])
+  precondition(editor.p.clips == moved && editor.selected == moved[0].id)
+  let video = Media(path: "/Drop fixture.mp4", frames: 120, video: true, audio: false)
+  editor.finishImport([.success(video)], at: 0, subtitles: [.success(original)])
+  precondition(editor.p.clips.map(\.start) == [90,150,0,30,90])
+  editor.undo()
+  precondition(editor.p.clips == moved && editor.p.assets.isEmpty)
+}
+print("Passed SRT offset, bilingual text, bounds, mixed video import and undo.")
+
+do {
+  precondition(TimelineWheel.pan(x: -30, y: 2, precise: true, shift: false, verticalOverflow: true) == 30)
+  precondition(TimelineWheel.pan(x: 0, y: -12, precise: true, shift: false, verticalOverflow: true) == nil)
+  precondition(TimelineWheel.pan(x: 0, y: -1, precise: false, shift: false, verticalOverflow: true) == 54)
+  let z = TimelineWheel.zoomed(2, first: 120, x: 200, width: 800, total: 2400, factor: 2)
+  precondition(z.zoom == 4 && z.first == 270)
+  let fit = TimelineWheel.zoomed(z.zoom, first: z.first, x: 200, width: 800, total: 2400, factor: 0.1)
+  precondition(fit.zoom == 1 && fit.first == 0)
+}
+print("Passed timeline wheel routing and cursor-centered zoom.")
+
+do {
+  let size = CGRect(x: 0, y: 0, width: 960, height: 540)
+  let target = bitmap(960, 540)!
+  target.setFillColor(ink("#000000"))
+  target.fill(size)
+  target.setFillColor(ink("#FFFFFF"))
+  for x in [30, 480] { target.fill(CGRect(x: x-2, y: 268, width: 4, height: 4)) }
+  let src = target.makeImage()!
+  precondition(FootageLook.image(src, look: .bokeh, amount: 0) === src)
+  func sample(_ edges: Bool, _ exporting: Bool) -> [UInt8] {
+    let output = FootageLook.image(src, look: .bokeh, amount: 1, exportVideo: exporting, edgesOnly: edges)
+    precondition(output.width == 960 && output.height == 540)
+    target.draw(output, in: size)
+    let row = target.data!.assumingMemoryBound(to: UInt8.self) + target.bytesPerRow * 270
+    return [30, 480, 488, 959].map { row[$0*4] }
+  }
+  let full = sample(false, false), edge = sample(true, false)
+  precondition(full[1] < 220 && full[2] > 0 && full[3] == 0)
+  precondition(edge[0] < 220 && edge[1] >= 254 && edge[2] == 0)
+  precondition(full == sample(false, true))
+  let filter = ClipFilter(look: .bokeh, amount: 0.7, bokehEdgesOnly: true)
+  let restored = try JSONDecoder().decode(ClipFilter.self, from: JSONEncoder().encode(filter))
+  precondition(restored == filter)
+}
+print("Passed bokeh blur, edge focus, preview/export matching, zero strength and persistence.")

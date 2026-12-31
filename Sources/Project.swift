@@ -298,6 +298,7 @@ enum FootageFilter: String, Codable, CaseIterable {
   case vhs = "VHS"
   case neon = "TikTok 式霓虹"
   case prism = "色差放射"
+  case bokeh = "博卡模糊"
   case edgeBlur = "边缘失焦"
   case backgroundKey = "去除背景"
 }
@@ -309,6 +310,7 @@ struct ClipFilter: Codable, Equatable {
   var keySensitivity: Double?
   var keyColor: UInt32?
   var keyOutsideOnly: Bool?
+  var bokehEdgesOnly: Bool?
   var sensitivity: Double { keySensitivity ?? BackgroundKey.defaultSensitivity }
   var outsideOnly: Bool { keyOutsideOnly ?? true }
   var entryFrames: Int { fadeInFrames ?? 0 }
@@ -472,7 +474,7 @@ struct VisualGeometry {
   }
 }
 struct Clip: Identifiable, Codable, Equatable {
-  static let playbackRateRange = 0.1...4.0
+  static let playbackRateRange = 0.1...Double.infinity
 
   var id = UUID()
   var groupID: UUID?
@@ -579,8 +581,8 @@ struct Clip: Identifiable, Codable, Equatable {
     sourceSpan = abs(span - Double(length)) < 1e-9 ? nil : span
   }
   mutating func retime(_ newRate: Double) throws {
-    guard kind.isMedia, Self.playbackRateRange.contains(newRate) else {
-      throw EditError.message(L("倍速范围为 0.1 至 4。"))
+    guard kind.isMedia, newRate.isFinite, Self.playbackRateRange.contains(newRate) else {
+      throw EditError.message(L("播放倍速须为不小于 0.1 的有限数值。"))
     }
     let span = sourceLength
     let count = max(1, Int((span / newRate).rounded()))
@@ -685,6 +687,8 @@ struct Clip: Identifiable, Codable, Equatable {
     let t = min(1.0, min(up, down))
     return eased ? t * t * (3 - 2 * t) : t
   }
+  var stages: StageMotion?
+  var headline: Headline?
   var motion = Motion.none
   var motionFrames = 15
   var motionContinuous: Bool?
@@ -705,7 +709,7 @@ struct Clip: Identifiable, Codable, Equatable {
   var unmodifiedFullFrame: Bool {
     kind == .video && x == 0.5 && y == 0.5 && angle == 0 && opacity == 1 && displayScale == 1
       && sourceCrop == nil && visualBorder == nil && pictureInset == nil && filters.isEmpty
-      && motion == .none && entranceFrames == 0
+      && motion == .none && entranceFrames == 0 && stages?.active != true
   }
   mutating func setSlide(_ frames: Int) {
     if motion == .slide { motion = .none }
@@ -950,6 +954,8 @@ struct Project: Codable, Equatable {
         c.motionZoom.map({ (1...3).contains($0) }) != false,
         c.audioMotion?.valid != false, c.motion != .audioPulse || c.supportsMotion,
         c.motion == .path ? (c.supportsMotion && c.motionPath?.valid == true) : c.motionPath == nil,
+        c.stages?.valid != false, c.stages == nil || c.supportsMotion,
+        c.headline == nil || c.kind == .text,
         c.linearMotion?.valid != false, c.motion != .linearMove || c.supportsMotion,
         (0.05...8).contains(c.displayScale), (0...1).contains(c.filterAmount ?? 1),
         c.filters.allSatisfy(\.valid),
@@ -966,7 +972,7 @@ struct Project: Codable, Equatable {
         throw EditError.message(L("工程图表数据无效。"))
       }
       if c.kind.isMedia {
-        guard let a = c.asset.flatMap({ media[$0] }), Clip.playbackRateRange.contains(c.rate),
+        guard let a = c.asset.flatMap({ media[$0] }), c.rate.isFinite, Clip.playbackRateRange.contains(c.rate),
           (-12...12).contains(c.pitch),
           (0..<1.0).contains(c.sourceFraction ?? 0), c.sourceLength > 0, c.sourceLength.isFinite,
           c.audioLoop.map({ $0.containsSource(c.sourceIn, through: Double(a.frames)) })
@@ -1348,6 +1354,17 @@ struct Project: Codable, Equatable {
 
 }
 enum SRT {
+  static func read(_ url: URL, at origin: Int = 0) throws -> [Clip] {
+    var clips = try parse(String(contentsOf: url, encoding: .utf8))
+    guard origin >= 0, origin <= maxFrames, clips.allSatisfy({ $0.end <= maxFrames - origin }) else {
+      throw EditError.message(L("素材超出工程时长上限。"))
+    }
+    if origin != 0 {
+      for i in clips.indices { clips[i].start += origin }
+    }
+    return clips
+  }
+
   static func parse(_ raw: String) throws -> [Clip] {
     let text = raw.replacingOccurrences(of: "\u{feff}", with: "").replacingOccurrences(
       of: "\r\n", with: "\n"

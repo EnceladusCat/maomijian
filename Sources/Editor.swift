@@ -385,6 +385,8 @@ final class Editor: ObservableObject {
   @Published private(set) var previewComposition: Composition?
   private var buildTicket: Progress?
   private var playWhenReady = false
+  private var previewSuspended = false
+  private var idleRelease: DispatchWorkItem?
   private var revision = 0, generation = UUID(), pending: DispatchWorkItem?, job: ExportJob?
   private let queue = DispatchQueue(label: "framecut.preview", qos: .userInitiated)
   private let fileReads = DispatchQueue(label: "framecut.import", qos: .userInitiated, attributes: .concurrent)
@@ -406,6 +408,10 @@ final class Editor: ObservableObject {
       }
       let next = bound(f, 0, self.timelineDuration)
       if self.transport.frame != next {
+        // Only bypass automatic buffering for the scheduled start.
+        if !self.player.automaticallyWaitsToMinimizeStalling {
+          self.player.automaticallyWaitsToMinimizeStalling = true
+        }
         self.transport.frame = next
         if self.status == L("预览缓冲中…") { self.status = L("就绪") }
         self.updateReadback(at: next)
@@ -435,8 +441,18 @@ final class Editor: ObservableObject {
       guard let self, let item = note.object as? AVPlayerItem, item === self.player.currentItem,
         self.transport.playing, self.exactSeek == nil, !self.busy else { return }
       self.status = L("预览缓冲中…")
+      if !self.player.automaticallyWaitsToMinimizeStalling {
+        self.player.automaticallyWaitsToMinimizeStalling = true
+        self.player.play()
+      }
     }
-    playbackNotifications = [ended, failed, stalled]
+    let visibility = NotificationCenter.default.addObserver(
+      forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main
+    ) { [weak self] note in
+      guard let self, let window = note.object as? NSWindow, window === self.workspaceWindow else { return }
+      self.previewVisibilityChanged(visible: window.occlusionState.contains(.visible))
+    }
+    playbackNotifications = [ended, failed, stalled, visibility]
   }
 
   deinit {
@@ -458,6 +474,38 @@ final class Editor: ObservableObject {
     } else {
       self.error = L("预览在 \(tc(transport.frame)) 中断。\n\(detail)\n请检查该位置的原素材。若有可正常播放的副本，可在素材列表中重新定位文件。")
     }
+  }
+
+  // An obscured, paused player can retain a full decoder queue. Keep the
+  // composition and playhead so returning needs only a frame-accurate seek.
+  func previewVisibilityChanged(visible: Bool) {
+    idleRelease?.cancel()
+    idleRelease = nil
+    if visible {
+      resumePreviewIfNeeded()
+      return
+    }
+    let release = DispatchWorkItem { [weak self] in
+      guard let self, self.workspaceWindow?.occlusionState.contains(.visible) != true,
+        !self.busy, !self.transport.playing, !self.playWhenReady, self.player.rate == 0,
+        self.scrubSession == nil, self.exactSeek == nil, self.liveCanvas.activeID == nil,
+        self.previewComposition != nil, self.player.currentItem?.status == .readyToPlay else { return }
+      self.previewSuspended = true
+      self.itemObservation = nil
+      self.player.replaceCurrentItem(with: nil)
+      self.scrubSources.removeAll()
+      self.readbackPreview.clear()
+      self.scrubPreview.clear()
+    }
+    idleRelease = release
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: release)
+  }
+
+  private func resumePreviewIfNeeded() {
+    guard previewSuspended, !busy, let composition = previewComposition else { return }
+    previewSuspended = false
+    replacePreviewItem(with: composition)
+    position()
   }
 
   private func replacePreviewItem(with composition: Composition) {
@@ -502,8 +550,10 @@ final class Editor: ObservableObject {
     auditionEnd = nil
     pendingAudition = nil
     if player.rate != 0 || transport.playing { player.pause() }
+    if !player.automaticallyWaitsToMinimizeStalling { player.automaticallyWaitsToMinimizeStalling = true }
     if transport.playing { transport.playing = false }
     readbackPreview.stopMotion()
+    if workspaceWindow?.occlusionState.contains(.visible) == false { previewVisibilityChanged(visible: false) }
     if status == L("预览缓冲中…") { status = L("就绪") }
   }
   func seek(_ f: Int) {
@@ -517,7 +567,7 @@ final class Editor: ObservableObject {
     retryFailedPreview()
     position()
   }
-  // Keep a single decode in flight while dragging. A release or a transport
+  // Coalesce pending pointer updates. A release or a transport
   // command invalidates its callback and seeks the exact requested frame.
   func scrub(_ frame: Int) {
     cancelBackgroundColorPick()
@@ -726,7 +776,20 @@ final class Editor: ObservableObject {
     // before the clock advances beyond the deferred cleanup's target.
     playWhenReady = false
     clearTemporaryPreview()
-    player.play()
+    // Start local, already-positioned video on a shared audio/video clock.
+    // Keep AVPlayer buffering for complex playback and external routes.
+    if let item = player.currentItem, item.status == .readyToPlay,
+      !player.isExternalPlaybackActive, !item.isPlaybackBufferEmpty,
+      let composition = previewComposition, !composition.usesReadbackPreview,
+      let slice = composition.instruction(at: transport.frame) as? Slice,
+      slice.sources.count == 1, !slice.clips.contains(where: { slice.stills[$0.id] != nil })
+    {
+      player.automaticallyWaitsToMinimizeStalling = false
+      let start = CMClockGetTime(CMClockGetHostTimeClock()) + time(2)
+      player.setRate(1, time: .invalid, atHostTime: start)
+    } else {
+      player.play()
+    }
   }
 
   func clearTimeSelection() {
@@ -740,6 +803,7 @@ final class Editor: ObservableObject {
     } else { seek(end) }
   }
   func play() {
+    resumePreviewIfNeeded()
     captionVoiceover.audition.stop()
     cancelBackgroundColorPick()
     cancelPathDrawing()
@@ -838,6 +902,7 @@ final class Editor: ObservableObject {
     install(next)
   }
   func rebuild(keepingCanvasFrame: Bool = false) {
+    previewSuspended = false
     // pause() requests a still from the outgoing composition. That request
     // can finish after the new player item has already started presenting.
     stopTransport(keepScrubImage: false)
@@ -927,12 +992,13 @@ final class Editor: ObservableObject {
     queue.async(execute: work)
   }
   private func didPrepare() {
+    if workspaceWindow?.occlusionState.contains(.visible) == false { previewVisibilityChanged(visible: false) }
     prepareBackgroundColorPick()
     // Start after the initial player seek so priming does not contend with
     // the frame the editor needs to paint as soon as an item opens.
     let revision = revision
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
-      guard let self, self.revision == revision, self.scrubSession == nil,
+      guard let self, self.revision == revision, !self.previewSuspended, self.scrubSession == nil,
         let request = self.fastScrubRequest(self.transport.frame) else { return }
       self.scrubPreview.warm(request.source, at: request.clip.sourceFrame(at: request.frame))
     }
@@ -971,6 +1037,11 @@ final class Editor: ObservableObject {
       if draft.kind.isRegion { project.clips[index].setRegion(draft.region); return }
       project.clips[index].x = draft.x
       project.clips[index].y = draft.y
+      if draft.kind.isArt && draft.kind != .caption {
+        project.clips[index].w = draft.w
+        project.clips[index].h = draft.h
+        project.clips[index].textAppearance = draft.textAppearance
+      }
       project.clips[index].angle = draft.angle
       project.clips[index].visualScale = draft.visualScale
       project.clips[index].sourceCrop = draft.sourceCrop
@@ -1192,6 +1263,20 @@ final class Editor: ObservableObject {
     selected = id
     if !(source.start..<source.end).contains(transport.frame) { seek(source.start) }
   }
+  func addHeadline() {
+    pause()
+    cropID = nil
+    regionTool = nil
+    var c = Clip.annotation(.text, at: min(transport.frame, maxFrames - 1))
+    c.headline = Headline()
+    c.text = L("主标题")
+    c.w = 0.72
+    c.h = 0.34
+    c.length = 150
+    c.stages = StageMotion(entry: .rise, exit: .fade)
+    insertAnnotation(c)
+  }
+
   func addEditorial(_ style: EditorialStyle) {
     pause()
     cropID = nil
@@ -1680,6 +1765,16 @@ final class Editor: ObservableObject {
       let moving = selectedIDs.count > 1 && selectedIDs.contains(c.id) ? selectedClips : [c]
       return -(moving.map(\.start).min() ?? c.start)...(maxFrames - (moving.map(\.end).max() ?? c.end))
     }
+    if selectedIDs.count > 1, selectedIDs.contains(c.id) {
+      return selectedClips.reduce(-maxFrames...maxFrames) { common, clip in
+        let range = trimRange(for: clip, edge: edge)
+        return max(common.lowerBound, range.lowerBound)...min(common.upperBound, range.upperBound)
+      }
+    }
+    return trimRange(for: c, edge: edge)
+  }
+
+  private func trimRange(for c: Clip, edge: Int) -> ClosedRange<Int> {
     let asset = p.asset(c.asset)
     let timedSource = c.kind.isMedia && asset?.isStill != true
     if edge < 0 {
@@ -1706,22 +1801,12 @@ final class Editor: ObservableObject {
       }
       return
     }
-    let asset = p.asset(c.asset)
-    let timedSource = c.kind.isMedia && asset?.isStill != true
-    edit(c.id) { v in
-      v.audioVisualization?.followsSource = false
-      if edge < 0 {
-        v.start = c.start + shift
-        v.length = c.length - shift
-        if c.kind == .timer { v.timerPhase = (c.timerPhase ?? 0) + shift }
-        v.captionSpeech?.trim(by: shift)
-        v.editorial?.trimStart(by: shift)
-        if shift > 0 { v.trimTravel(from: c, to: v.start..<v.end) }
-        if timedSource { v.trimSource(from: c) }
-      } else if edge > 0 {
-        v.setTailLength(c.length + shift, from: c, timedSource: timedSource)
-      } else {
-        v.start = c.start + shift
+    let ids = selectedIDs.contains(c.id) ? Set(selectedIDs) : [c.id]
+    change { project in
+      for index in project.clips.indices where ids.contains(project.clips[index].id) {
+        let original = project.clips[index]
+        let timed = original.kind.isMedia && project.asset(original.asset)?.isStill != true
+        Self.applyDrag(&project.clips[index], from: original, edge: edge, shift: shift, timedSource: timed)
       }
     }
   }
@@ -1803,7 +1888,7 @@ final class Editor: ObservableObject {
   }
   func importPanel() {
     let panel = NSOpenPanel()
-    panel.allowedContentTypes = WebMImport.contentTypes
+    panel.allowedContentTypes = WebMImport.contentTypes + [UTType(filenameExtension: "srt") ?? .plainText]
     panel.allowsMultipleSelection = true
     if panel.runModal() == .OK { importURLs(panel.urls) }
   }
@@ -1815,16 +1900,27 @@ final class Editor: ObservableObject {
     if usesWebM { status = preparing }
     let queue = usesWebM ? webMReads : fileReads
     queue.async {
-      let results = urls.map { u in Result { try WebMImport.inspectForEditing(u) } }
+      var results = [Result<Media, Error>]()
+      var subtitles = [Result<[Clip], Error>]()
+      for url in urls {
+        if url.pathExtension.lowercased() == "srt" {
+          subtitles.append(Result { try SRT.read(url, at: frame ?? 0) })
+        } else {
+          results.append(Result { try WebMImport.inspectForEditing(url) })
+        }
+      }
+      let mediaResults = results, subtitleResults = subtitles
       DispatchQueue.main.async {
         guard gen == self.generation else { return }
         if usesWebM && self.status == preparing { self.status = L("就绪") }
-        self.finishImport(results, at: frame)
+        self.finishImport(mediaResults, at: frame, subtitles: subtitleResults)
       }
     }
   }
 
-  func finishImport(_ results: [Result<Media, Error>], at frame: Int?) {
+  func finishImport(_ results: [Result<Media, Error>], at frame: Int?,
+                    subtitles: [Result<[Clip], Error>] = []) {
+    var captions = [Clip]()
     var errors = [String]()
     var inserted = [Clip]()
     var cursor = frame
@@ -1864,8 +1960,20 @@ final class Editor: ObservableObject {
           errors.append(error.localizedDescription)
         }
       }
+      for result in subtitles {
+        switch result {
+        case .success(let cues): captions.append(contentsOf: cues)
+        case .failure(let error): errors.append(error.localizedDescription)
+        }
+      }
+      project.clips.append(contentsOf: captions)
     }
-    if let first = inserted.first, let last = inserted.last, p.clips.last?.id == last.id {
+    guard let last = captions.last ?? inserted.last, p.clips.last?.id == last.id else {
+      if !errors.isEmpty { error = errors.joined(separator: "\n") }
+      return
+    }
+    if !captions.isEmpty { status = L("已导入 \(captions.count) 条字幕") }
+    if let first = inserted.first, let last = inserted.last {
       if frame == nil {
         selected = last.id
       } else {
@@ -1876,6 +1984,10 @@ final class Editor: ObservableObject {
       seek(first.start)
       let importedIDs = Set(inserted.compactMap(\.asset))
       p.assets.filter { importedIDs.contains($0.id) }.forEach { loadThumb($0) }
+    } else if let first = captions.min(by: { $0.start < $1.start }) {
+      selected = first.id
+      seek(first.start)
+      revealFrame.send(first.start)
     }
     if !errors.isEmpty { error = errors.joined(separator: "\n") }
   }
@@ -1923,7 +2035,7 @@ final class Editor: ObservableObject {
 
   private func readSubtitles(_ url: URL, complete: @escaping (Result<[Clip], Error>) -> Void) {
     fileReads.async {
-      let result = Result { try SRT.parse(String(contentsOf: url, encoding: .utf8)) }
+      let result = Result { try SRT.read(url) }
       DispatchQueue.main.async { complete(result) }
     }
   }
@@ -2546,4 +2658,23 @@ final class Editor: ObservableObject {
     }
   }
   func cancelExport() { job?.cancel() }
+}
+
+extension Editor {
+  private static func applyDrag(_ v: inout Clip, from c: Clip, edge: Int, shift: Int, timedSource: Bool) {
+    v.audioVisualization?.followsSource = false
+    if edge < 0 {
+      v.start = c.start + shift
+      v.length = c.length - shift
+      if c.kind == .timer { v.timerPhase = (c.timerPhase ?? 0) + shift }
+      v.captionSpeech?.trim(by: shift)
+      v.editorial?.trimStart(by: shift)
+      if shift > 0 { v.trimTravel(from: c, to: v.start..<v.end) }
+      if timedSource { v.trimSource(from: c) }
+    } else if edge > 0 {
+      v.setTailLength(c.length + shift, from: c, timedSource: timedSource)
+    } else {
+      v.start = c.start + shift
+    }
+  }
 }

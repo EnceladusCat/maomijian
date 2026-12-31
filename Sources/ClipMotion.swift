@@ -28,7 +28,7 @@ private enum Bounce {
 }
 
 extension Clip {
-  func placement(
+  func basePlacement(
     at frame: Int, canvas: CGSize, geometry: VisualGeometry? = nil, captionStyle: CaptionStyle? = nil,
     audioLevel: Double = 0
   ) -> ClipPlacement {

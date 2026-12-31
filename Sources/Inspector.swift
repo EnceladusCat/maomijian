@@ -493,11 +493,13 @@ struct Inspector: View {
     Label(e.p.asset(c.asset)?.isStill == true ? L("图片") : c.kind.title, systemImage: c.kind.icon).font(
       .headline
     ).foregroundStyle(UI.color(c.kind))
+    if c.kind == .text { HeadlineControls(editor: e, clip: c).id(c.id) }
     if c.kind == .chart, let chart = c.chart { chartProperties(c, chart: chart) }
     if let visual = c.audioVisualization { AudioVisualizationControls(editor: e, clip: c, visual: visual) }
     if let spec = c.editorial { EditorialControls(editor: e, clip: c, spec: spec).id(c.id) }
     if c.supportsMotion {
       motionControls([c])
+      StageControls(editor: e, clips: [c])
       Divider()
     }
     if let inset = c.pictureInset, c.kind == .video { PictureInsetControls(editor: e, clip: c, inset: inset) }
@@ -600,7 +602,7 @@ struct Inspector: View {
       Divider()
       timerProperties(c)
     }
-    if c.kind == .text || c.kind == .caption {
+    if (c.kind == .text || c.kind == .caption) && c.headline == nil {
       Divider()
       SectionName(name: L("正文"))
       Writing(value: c.text) { v in e.edit(c.id) { $0.text = v } }.id(c.id)
@@ -613,7 +615,7 @@ struct Inspector: View {
           .disabled(e.timelineLayout.nextCaption[c.id] == nil)
       }
     }
-    if c.kind == .text {
+    if c.kind == .text && c.headline == nil {
       duotoneControls(c)
       Divider()
       textMotion(c)
@@ -635,7 +637,7 @@ struct Inspector: View {
         && c.editorial?.style != .scrollingText {
         colorControl(L("颜色"), c.color) { hex in e.edit(c.id) { $0.color = hex } }
       }
-      if c.kind.supportsRelief {
+      if c.kind.supportsRelief && c.headline == nil {
         Picker(L("3D 样式"), selection: Binding(
           get: { c.reliefStyle ?? .flat }, set: { value in
             e.edit(c.id) {
@@ -652,7 +654,7 @@ struct Inspector: View {
         }
       }
     }
-    if c.kind == .text || c.kind == .timer {
+    if (c.kind == .text || c.kind == .timer) && c.headline == nil {
       Divider()
       typography(c)
     }
@@ -860,6 +862,8 @@ struct Inspector: View {
             if let first = clips.first {
               let ids = Set(clips.map(\.id))
               Divider()
+              Text(L("拖动所选片段的左边或右边，可一起增减时长。"))
+                .font(.caption).foregroundStyle(UI.muted).fixedSize(horizontal: false, vertical: true)
               Toggle(L("相邻片段保持相接"), isOn: $keepAdjacent)
                 .help(L("只移动同一轨道上原本相接的所选片段，保留每组首个片段的起点。"))
               NumberRow(
@@ -875,6 +879,7 @@ struct Inspector: View {
               Divider()
               SectionName(name: L("动画 · \(animated.count) 个片段"))
               motionControls(animated)
+              StageControls(editor: e, clips: animated)
               if !animated.allSatisfy({ $0.motion == .none && $0.entranceFrames == 0 }) {
                 Button(L("试播动画")) { e.previewMotion(animated) }.buttonStyle(QuietButton())
               }

@@ -55,7 +55,7 @@ export PKG_CONFIG_PATH="$work/dav1d-install/lib/pkgconfig"
   --enable-decoder=pcm_s16le,vp8,vp9,libdav1d,opus,vorbis \
   --enable-parser=vp8,vp9,av1,opus,vorbis \
   --enable-encoder=aac,h264_videotoolbox,pcm_s16le --enable-muxer=ipod,mp4,caf \
-  --enable-filter=aresample,pad,scale,apad,afftdn,atrim,asetpts,asetrate
+  --enable-filter=aresample,pad,scale,apad,afftdn,atrim,asetpts,asetrate,atempo
 make -j 6 ffmpeg
 
 notices="$destination/Resources/AudioExport"

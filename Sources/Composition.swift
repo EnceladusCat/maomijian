@@ -91,7 +91,7 @@ final class Slice: NSObject, AVVideoCompositionInstructionProtocol {
     presentsCaptionsSeparately = editing && compositedClips.isEmpty
     inlineCaptions = editing ? captions : []
     animatedCaptions = captions.contains {
-      $0.motion != .none || $0.entranceFrames > 0
+      $0.motion != .none || $0.entranceFrames > 0 || $0.stages?.active == true
         || (painter.project.captionStyle?.highlightsSpeech == true && $0.alignedCaptionSpeech != nil)
     }
     self.sources = sources
@@ -774,10 +774,13 @@ func buildMediaGraph(
         let input: AVAssetTrack
         let inputRange: CMTimeRange
         let inputURL: URL
-        if c.pitch != 0 || c.denoise > 0 {
+        // AVFoundation's spectral mixer can stall at extreme compression ratios.
+        // Resolve the entire high-speed stretch before scheduling the track.
+        let tempo = c.effectiveRate > 4 ? c.effectiveRate : 1
+        if c.pitch != 0 || c.denoise > 0 || tempo > 1 {
           let file = try ProcessedAudio.make(
             source.asset, track: original, range: range, semitones: c.pitch,
-            denoise: c.denoise, cancelled: cancelled)
+            denoise: c.denoise, tempo: tempo, cancelled: cancelled)
           processedAudio.append(file)
           guard let t = file.readable.tracks(withMediaType: .audio).first else {
             throw EditError.message(L("无法读取处理后的音轨。"))
@@ -798,7 +801,7 @@ func buildMediaGraph(
                                   parameters: lanes.map(audioParameters(for:)), cancelled: cancelled)
           } else {
             try lane.insertTimeRange(inputRange, of: input, at: start)
-            if inputRange.duration != duration {
+            if inputRange.duration != duration && tempo == 1 {
               lane.scaleTimeRange(
                 CMTimeRange(start: start, duration: inputRange.duration), toDuration: duration)
             }

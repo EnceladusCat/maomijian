@@ -1,5 +1,10 @@
 import SwiftUI
 
+struct SelectionDrag: Equatable {
+  var offset: CGFloat = 0
+  var edge: Int = 0
+}
+
 // A lane draws its visible clips together. Switching tools or editing another
 // lane no longer lays out a separate view hierarchy for every visible clip.
 struct ClipLane: NSViewRepresentable {
@@ -13,7 +18,7 @@ struct ClipLane: NSViewRepresentable {
     let pieces: [Piece]
     let selection: Set<UUID>
     let first: Double, per: Double
-    let groupOffset: CGFloat
+    let groupOffset: SelectionDrag
   }
   static func rowHeight(_ kind: Kind) -> CGFloat { kind.isMedia ? 37 : 30 }
   static func clipBox(_ clip: Clip, first: Double, per: Double) -> CGRect {
@@ -24,7 +29,7 @@ struct ClipLane: NSViewRepresentable {
   let editor: Editor, layout: Layout
   let laneClipIDs: () -> [UUID]
   let showAlignment: (Int?) -> Void
-  @Binding var groupOffset: CGFloat
+  @Binding var groupOffset: SelectionDrag
 
   func makeNSView(context: Context) -> Surface { Surface() }
   func updateNSView(_ view: Surface, context: Context) {
@@ -34,6 +39,7 @@ struct ClipLane: NSViewRepresentable {
     view.laneClipIDs = laneClipIDs
     if view.layoutData != layout {
       view.layoutData = layout
+      if layout.groupOffset.offset == 0 { view.window?.invalidateCursorRects(for: view) }
       view.needsDisplay = true
     }
   }
@@ -41,7 +47,7 @@ struct ClipLane: NSViewRepresentable {
   final class Surface: NSView, NSViewToolTipOwner {
     weak var editor: Editor?
     var layoutData: Layout?
-    var groupMove: ((CGFloat) -> Void)?
+    var groupMove: ((SelectionDrag) -> Void)?
     var showAlignment: ((Int?) -> Void)?
     var laneClipIDs: (() -> [UUID])?
     private var pressed: Clip?, origin: CGFloat = 0, delta: CGFloat = 0, edge = 0
@@ -62,13 +68,28 @@ struct ClipLane: NSViewRepresentable {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    private func grip(_ width: CGFloat) -> CGFloat { width > 10 ? min(7, width / 3) : 0 }
+    override func resetCursorRects() {
+      super.resetCursorRects()
+      guard let d = layoutData else { return }
+      for piece in d.pieces where d.selection.contains(piece.clip.id) {
+        let box = rect(piece.clip, d)
+        let width = grip(box.width)
+        guard width > 0 else { continue }
+        for x in [box.minX, box.maxX - width] {
+          let area = CGRect(x: x, y: box.minY, width: width, height: box.height).intersection(bounds)
+          if !area.isEmpty { addCursorRect(area, cursor: .resizeLeftRight) }
+        }
+      }
+    }
     private func rect(_ c: Clip, _ layout: Layout) -> CGRect {
       var left = (Double(c.start) - layout.first) * layout.per
       var right = left + Double(c.length) * layout.per
       let primary = pressed?.id == c.id
-      let shift = primary ? delta : (layout.selection.contains(c.id) ? layout.groupOffset : 0)
-      if !primary || edge <= 0 { left += shift }
-      if !primary || edge >= 0 { right += shift }
+      let shift = primary ? delta : (layout.selection.contains(c.id) ? layout.groupOffset.offset : 0)
+      let side = primary ? edge : layout.groupOffset.edge
+      if side <= 0 { left += shift }
+      if side >= 0 { right += shift }
       return CGRect(x: left, y: 2.5, width: max(2, right - left), height: rowHeight(c.kind) - 5)
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -119,7 +140,7 @@ struct ClipLane: NSViewRepresentable {
               withAttributes: Self.label)
           }
         }
-        if selected && data.selection.count == 1 && box.width > 18 {
+        if selected && box.width > 18 {
           if let reveal = p.clip.editorial?.activeMetricReveal, reveal.offsetFrames >= 0 {
             let leading = pressed?.id == p.clip.id && edge < 0 ? full.minX - delta : full.minX
             let x = leading + Double(reveal.offsetFrames) * data.per
@@ -136,7 +157,7 @@ struct ClipLane: NSViewRepresentable {
             }
           }
           NSColor.white.setFill()
-          for x in [box.minX + 3, box.maxX - 5] {
+          for x in [full.minX + 3, full.maxX - 5] {
             NSBezierPath(
               roundedRect: CGRect(x: x, y: 10, width: 2, height: 10), xRadius: 1, yRadius: 1
             ).fill()
@@ -320,19 +341,20 @@ struct ClipLane: NSViewRepresentable {
         e.pickClip(c.id, lane: flags.contains(.shift) ? laneClipIDs?() ?? [] : [], modifiers: flags)
       }
       pressed = c
-      if e.selectedIDs.count == 1 && Double(c.length) * d.per > 10 {
+      if !modified && Double(c.length) * d.per > 10 {
         let left = (Double(c.start) - d.first) * d.per
         let right = left + Double(c.length) * d.per
-        if abs(point.x - left) < 5 { edge = -1 } else if abs(point.x - right) < 5 { edge = 1 }
+        let width = grip(right - left)
+        if abs(point.x - left) < width { edge = -1 } else if abs(point.x - right) < width { edge = 1 }
       }
       guard !modified else { return }
-      let moving = edge == 0 ? e.selectedClips : [c]
-      movesSelection = edge == 0 && moving.count > 1
+      let moving = e.selectedClips
+      movesSelection = moving.count > 1
       let ids = Set(moving.map(\.id))
       var targets = [0, e.transport.frame] + e.p.timelineMarkers.map(\.frame)
       for other in e.p.clips where !ids.contains(other.id) { targets += [other.start, other.end] }
       var anchors = edge == 0 ? [c.start, c.end] : [edge < 0 ? c.start : c.end]
-      if movesSelection {
+      if movesSelection && edge == 0 {
         for outer in [moving.map(\.start).min(), moving.map(\.end).max()].compactMap({ $0 })
         where !anchors.contains(outer) { anchors.append(outer) }
       }
@@ -352,7 +374,7 @@ struct ClipLane: NSViewRepresentable {
       let next = Double(placement.shift) * d.per
       guard next != delta else { return }
       delta = next
-      if movesSelection { groupMove?(delta) }
+      if movesSelection { groupMove?(SelectionDrag(offset: delta, edge: edge)) }
       needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
@@ -371,7 +393,7 @@ struct ClipLane: NSViewRepresentable {
         snap = nil
         delta = 0
         edge = 0
-        if movesSelection { groupMove?(0) }
+        if movesSelection { groupMove?(SelectionDrag()) }
         movesSelection = false
         showAlignment?(nil)
         needsDisplay = true
@@ -379,12 +401,16 @@ struct ClipLane: NSViewRepresentable {
       guard let snap, let c = pressed, let d = layoutData, let e = editor else { return }
       let dx = convert(event.locationInWindow, from: nil).x - origin
       if abs(dx) < 2 {
-        e.selected = c.id
+        if edge == 0 { e.selected = c.id }
         e.seek(bound(Int((d.first + origin / d.per).rounded()), c.start, c.end - 1))
         return
       }
-      e.move(c, by: snap.placement(for: dx / d.per, per: d.per,
-        snapping: editor?.snapping == true && !event.modifierFlags.contains(.option)).shift, edge: edge)
+      let shift = snap.placement(for: dx / d.per, per: d.per,
+        snapping: e.snapping && !event.modifierFlags.contains(.option)).shift
+      if movesSelection && edge != 0 && shift == 0 && (dx > 0 ? snap.limits.upperBound : snap.limits.lowerBound) == 0 {
+        e.status = L("所选片段已到裁剪边界，请检查源素材余量或片段长度。")
+      }
+      e.move(c, by: shift, edge: edge)
     }
   }
 }

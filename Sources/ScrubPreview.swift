@@ -12,14 +12,22 @@ final class ScrubPreview: ObservableObject {
 
   final class Source {
     let generator: AVAssetImageGenerator
+    private let asset: AVURLAsset
+    private let limit: CGSize
+    func makeGenerator() -> AVAssetImageGenerator {
+      let other = AVAssetImageGenerator(asset: asset)
+      other.maximumSize = limit
+      return other
+    }
     private(set) var used = false
 
     func markUsed() { used = true }
 
     init(_ path: String, size: CGSize) {
-      generator = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: path)))
-      generator.maximumSize = CGSize(width: max(size.width, size.height), height: max(size.width, size.height))
-      generator.appliesPreferredTrackTransform = false
+      asset = AVURLAsset(url: URL(fileURLWithPath: path))
+      generator = AVAssetImageGenerator(asset: asset)
+      limit = CGSize(width: max(size.width, size.height), height: max(size.width, size.height))
+      generator.maximumSize = limit
     }
   }
 
@@ -37,16 +45,15 @@ final class ScrubPreview: ObservableObject {
            bounds: bounds, painter: painter)
     }
 
-    func render() async -> Frame? {
+    func render(using generator: AVAssetImageGenerator, fine: Bool) async -> Frame? {
       let lower = max(bounds.lowerBound, frame - 4)
       let upper = min(bounds.upperBound - 1, frame + 4)
       guard lower <= frame, upper >= frame else { return nil }
       let sourceFrame = clip.sourceFrame(at: frame)
       let sourceTime = CMTime(seconds: sourceFrame / Double(fps), preferredTimescale: 600_000)
-      let generator = source.generator
-      generator.requestedTimeToleranceBefore = CMTime(
+      generator.requestedTimeToleranceBefore = fine ? .zero : CMTime(
         seconds: (sourceFrame - clip.sourceFrame(at: lower)) / Double(fps), preferredTimescale: 600_000)
-      generator.requestedTimeToleranceAfter = CMTime(
+      generator.requestedTimeToleranceAfter = fine ? .zero : CMTime(
         seconds: (clip.sourceFrame(at: upper) - sourceFrame) / Double(fps), preferredTimescale: 600_000)
       guard let decoded = try? await generator.image(at: sourceTime), !Task.isCancelled else { return nil }
       let sourceOffset = (decoded.actualTime - sourceTime).seconds
@@ -65,9 +72,15 @@ final class ScrubPreview: ObservableObject {
   }
 
   @Published private(set) var frame: Frame?
-  // A single decode per generator. Retain the most recent pointer target
-  // without cancelling the hardware decoder every time the mouse moves.
-  private var running = false
+  // Each generator owns one request at a time. A second slot can overlap
+  // decoding with composition. Never queue more than the latest input.
+  private var occupied = Set<Int>()
+  private var serial = 0
+  private var displayedSerial = 0
+  private var previousTarget: Int?
+  private var fine = false
+  private var secondary: (source: Source, generator: AVAssetImageGenerator)?
+  private var currentClip: UUID?
   private var next: Request?
   private var session: UUID?
   private var latestTarget: ((Int) -> Request?)?
@@ -78,6 +91,9 @@ final class ScrubPreview: ObservableObject {
     _ request: Request, session id: UUID,
     latest: @escaping (Int) -> Request?, failure: @escaping (Int) -> Void
   ) {
+    fine = session == id && previousTarget.map { abs($0 - request.frame) <= 4 } == true
+    previousTarget = request.frame
+    currentClip = request.clip.id
     session = id
     latestTarget = latest
     onFailure = failure
@@ -87,9 +103,9 @@ final class ScrubPreview: ObservableObject {
 
   // Prime the decoder using normal playback time, without displaying a frame.
   func warm(_ source: Source, at frame: Double) {
-    guard !source.used, !running, session == nil else { return }
+    guard !source.used, occupied.isEmpty, session == nil else { return }
     source.markUsed()
-    running = true
+    occupied.insert(0)
     let work = Task.detached(priority: .utility) {
       let tolerance = CMTime(seconds: 0.4, preferredTimescale: 600)
       source.generator.requestedTimeToleranceBefore = tolerance
@@ -100,13 +116,16 @@ final class ScrubPreview: ObservableObject {
     Task { @MainActor [weak self] in
       await work.value
       guard let self else { return }
-      self.running = false
+      self.occupied.remove(0)
       self.decodeNext()
     }
   }
 
   func stopKeepingImage() {
     session = nil
+    currentClip = nil
+    secondary = nil
+    previousTarget = nil
     next = nil
     latestTarget = nil
     onFailure = nil
@@ -118,24 +137,37 @@ final class ScrubPreview: ObservableObject {
   }
 
   private func decodeNext() {
-    guard !running, let request = next, let id = session else { return }
-    running = true
+    guard let request = next, let id = session, occupied.count < 2 else { return }
+    let slot = occupied.contains(0) ? 1 : 0
+    occupied.insert(slot)
+    serial += 1
+    let ticket = serial
+    let generator: AVAssetImageGenerator
+    if slot == 0 {
+      generator = request.source.generator
+    } else if let secondary, secondary.source === request.source {
+      generator = secondary.generator
+    } else {
+      generator = request.source.makeGenerator()
+      secondary = (request.source, generator)
+    }
+    let precise = fine
     request.source.markUsed()
     next = nil
     let adjusted = latestTarget?(request.frame) ?? request
     let started = CACurrentMediaTime()
-    let work = Task.detached(priority: .userInitiated) { await adjusted.render() }
+    let work = Task.detached(priority: .userInitiated) { await adjusted.render(using: generator, fine: precise) }
     Task { @MainActor [weak self] in
       let updated = await work.value
       guard let self else { return }
-      self.running = false
-      if self.session == id {
+      self.occupied.remove(slot)
+      if self.session == id, ticket > self.displayedSerial, self.currentClip == adjusted.clip.id {
         if let updated {
           let delay = bound(CACurrentMediaTime() - started, 0.008, 0.070)
           self.decodeDelay = 0.7 * self.decodeDelay + 0.3 * delay
-          if (self.next == nil || self.next?.slice === adjusted.slice),
-            self.frame?.number != updated.number { self.frame = updated }
-        } else if self.next == nil {
+          self.displayedSerial = ticket
+          if self.frame?.number != updated.number { self.frame = updated }
+        } else if self.next == nil && self.serial == ticket {
           self.onFailure?(request.frame)
         }
       }

@@ -198,14 +198,14 @@ struct CaptionCanvasFrame: View, Equatable {
   }
 }
 
-private struct PreviewScrollSurface: NSViewRepresentable {
-  let zoom: (Double, Bool) -> Void
+struct ScrollSurface: NSViewRepresentable {
+  let handle: (NSEvent, CGPoint) -> Bool
 
   func makeNSView(context: Context) -> Surface { Surface() }
-  func updateNSView(_ view: Surface, context: Context) { view.zoom = zoom }
+  func updateNSView(_ view: Surface, context: Context) { view.handle = handle }
 
   final class Surface: NSView {
-    var zoom: ((Double, Bool) -> Void)?
+    var handle: ((NSEvent, CGPoint) -> Bool)?
     private var monitor: Any?
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -218,11 +218,9 @@ private struct PreviewScrollSurface: NSViewRepresentable {
       monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
         guard let self, let window = self.window, event.window === window,
           window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isHiddenOrHasHiddenAncestor,
-          self.bounds.intersection(self.visibleRect).contains(self.convert(event.locationInWindow, from: nil)),
-          event.momentumPhase.isEmpty, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX)
-        else { return event }
-        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.004 : event.deltaY * 0.12
-        self.zoom?(exp(bound(delta, -0.4, 0.4)), event.modifierFlags.contains(.option))
+          let handle = self.handle else { return event }
+        let point = self.convert(event.locationInWindow, from: nil)
+        guard self.bounds.intersection(self.visibleRect).contains(point), handle(event, point) else { return event }
         return nil
       }
     }
@@ -362,13 +360,18 @@ struct Preview: View {
         }.frame(width: geo.size.width, height: geo.size.height)
           .clipped()
           .background {
-            PreviewScrollSurface { factor, resize in
-              guard resize else { adjustZoom(by: factor); return }
+            ScrollSurface { event, _ in
+              guard event.momentumPhase.isEmpty, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return false }
+              let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.004 : event.deltaY * 0.12
+              let factor = exp(bound(delta, -0.4, 0.4))
+              let resize = event.modifierFlags.contains(.option)
+              guard resize else { adjustZoom(by: factor); return true }
               guard !hand, drawing == nil, colorPick == nil, regionTool == nil,
                 e.selectedIDs.count == 1, let clip = e.clip, clip.kind == .video, e.cropID != clip.id,
-                (clip.start..<clip.end).contains(e.transport.frame) else { return }
+                (clip.start..<clip.end).contains(e.transport.frame) else { return true }
               let base = e.mediaScaling.draft.flatMap { $0.id == clip.id ? $0 : nil } ?? clip
               e.mediaScaling.update(clip, scale: base.displayScale * factor, editor: e, wheel: true)
+              return true
             }
               .accessibilityHidden(true)
           }
@@ -492,6 +495,9 @@ private struct CanvasControls: View {
       .onDisappear {
         if e.liveCanvas.activeID == c.id { e.liveCanvas.clear() }
         clearGuides()
+      }
+      if c.kind != .caption {
+        AnnotationHandles(editor: e, original: c, shown: object, canvas: size) { draft = $0 }.id(c.id)
       }
       CanvasGuides(x: xGuide, y: yGuide, canvas: size, pixelsPerPoint: e.p.canvas.size(e.preview).width / w)
     }

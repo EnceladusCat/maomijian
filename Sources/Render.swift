@@ -450,7 +450,21 @@ final class FramePainter {
     let id: UUID
     let variant: Int
   }
-  private var artworks = [ArtworkKey: (text: String, waiting: Bool, spoken: CaptionSpeechHighlight, image: CGImage)]()
+  // Budget raster bytes rather than assuming a subtitle and a full-frame
+  // graphic cost the same. Keep layers used together hot even at 4K.
+  private struct ArtworkEntry {
+    let text: String
+    let waiting: Bool
+    let spoken: CaptionSpeechHighlight
+    let image: CGImage
+    var lastFrame: Int
+    var access: UInt64
+    var cost: Int { image.bytesPerRow * image.height }
+  }
+  private var artworks = [ArtworkKey: ArtworkEntry]()
+  private var artworkBytes = 0
+  private var artworkAccess: UInt64 = 0
+  private static let artworkBudget = 16 * 1024 * 1024
   private var textLayouts = [UUID: (text: String, appearance: TextAppearance, color: String, layout: FixedText)]()
   private var scrollLayouts = [UUID: (
     text: String, settings: EditorialScroller, color: String, width: CGFloat, layout: ScrollingTextLayout)]()
@@ -540,15 +554,29 @@ final class FramePainter {
     let key = ArtworkKey(id: c.id, variant: c.editorial?.textureVariant(at: frame - c.start) ?? 0)
     lock.lock()
     defer { lock.unlock() }
+    artworkAccess &+= 1
     if let cached = artworks[key], cached.text == text, cached.waiting == waitingForReveal, cached.spoken == spoken {
+      artworks[key]?.lastFrame = frame
+      artworks[key]?.access = artworkAccess
       return cached.image
     }
-    if artworks.count >= 48 { artworks.removeAll(keepingCapacity: true) }
     var drawing = c
     drawing.text = text
     guard let result = artwork(drawing, size: size, style: project.captionStyle,
                                waitingForReveal: waitingForReveal, localFrame: frame - c.start) else { return nil }
-    artworks[key] = (text, waitingForReveal, spoken, result)
+    let entry = ArtworkEntry(text: text, waiting: waitingForReveal, spoken: spoken,
+                             image: result, lastFrame: frame, access: artworkAccess)
+    if let old = artworks.removeValue(forKey: key) { artworkBytes -= old.cost }
+    while artworks.count >= 48 || artworkBytes + entry.cost > Self.artworkBudget {
+      let full = artworks.count >= 48
+      guard let oldest = artworks.lazy.filter({
+        full || $0.key.id == key.id || $0.value.lastFrame != frame
+      }).min(by: { $0.value.access < $1.value.access }) else { break }
+      artworks.removeValue(forKey: oldest.key)
+      artworkBytes -= oldest.value.cost
+    }
+    artworks[key] = entry
+    artworkBytes += entry.cost
     return result
   }
   private func layout(for c: Clip, appearance: TextAppearance, at frame: Int) -> FixedText {
@@ -609,7 +637,8 @@ final class FramePainter {
           return BackgroundKey.image(image, sensitivity: filter.sensitivity, strength: filter.amount,
             color: filter.keyColor, outsideOnly: filter.outsideOnly)
         default:
-          return FootageLook.image(image, look: filter.look, amount: filter.amount, exportVideo: exportVideo)
+          return FootageLook.image(image, look: filter.look, amount: filter.amount,
+            exportVideo: exportVideo, edgesOnly: filter.bokehEdgesOnly == true)
         }
       }
     }
@@ -990,10 +1019,20 @@ final class FramePainter {
     let W = size.width
     let H = size.height
     let sample = bound(frame, c.start, c.end - 1)
+    let stage = c.stagePose(sample)
+    guard stage.alpha > 0, stage.reveal > 0 else { return }
     let placement = c.placement(at: sample, canvas: size, captionStyle: project.captionStyle,
                                 audioLevel: audioMotionLevel(for: c, at: sample))
     g.saveGState()
     g.concatenate(placement.transform(degrees: c.angle))
+    if stage.reveal < 1 {
+      let width = c.w * W * stage.reveal
+      g.clip(to: CGRect(x: -width/2, y: -H*2, width: width, height: H*4))
+    }
+    if stage.alpha < 1 {
+      g.setAlpha(stage.alpha)
+      g.beginTransparencyLayer(auxiliaryInfo: nil)
+    }
     g.setAlpha(c.opacity)
     g.scaleBy(x: 1, y: -1)
     let unit = min(W, H) / 1080
@@ -1010,6 +1049,8 @@ final class FramePainter {
       let w = c.w * W, h = c.h * H
       paintChart(c, spec: chart, progress: chart.progress(at: sample, in: c),
                  frame: CGRect(x: -w / 2, y: -h / 2, width: w, height: h), in: g)
+    } else if let title = c.headline {
+      title.draw(c, age: max(0, sample - c.start - (c.stages?.delay ?? 0)), in: artworkBounds(c, size: size, style: nil), context: g)
     } else if c.kind == .text, let animation = c.textAnimation, animation.enabled {
       animationLayout(for: c).draw(c, animation: animation, frame: sample, in: g)
     } else if (c.kind == .text || c.kind == .timer), var appearance = c.textAppearance, appearance.usesFixedSize {
@@ -1022,6 +1063,7 @@ final class FramePainter {
       }
       g.draw(image, in: artworkBounds(c, size: size, style: project.captionStyle))
     }
+    if stage.alpha < 1 { g.endTransparencyLayer() }
     g.restoreGState()
   }
 
@@ -1164,6 +1206,8 @@ final class FramePainter {
   private func paintFootage(_ c: Clip, picture p: Picture, frame: Int, in g: CGContext, decorations: Bool = true) {
     g.saveGState()
     defer { g.restoreGState() }
+    let stage = c.stagePose(frame)
+    guard stage.alpha > 0, stage.reveal > 0 else { return }
     let (filters, stable) = sampledFilters(c, at: frame)
     let im = !p.still && !filters.isEmpty
       ? filteredVideo(p.image, clip: c, filters: filters)
@@ -1174,6 +1218,15 @@ final class FramePainter {
     let placement = c.placement(at: frame, canvas: size, geometry: layout,
                                 audioLevel: audioMotionLevel(for: c, at: frame))
     g.concatenate(placement.transform(degrees: c.angle))
+    if stage.reveal < 1 {
+      let width = layout.visible.width * stage.reveal
+      g.clip(to: CGRect(x: layout.visible.midX - width/2, y: layout.visible.minY, width: width, height: layout.visible.height))
+    }
+    if stage.alpha < 1 {
+      g.setAlpha(stage.alpha)
+      g.beginTransparencyLayer(auxiliaryInfo: nil)
+    }
+    defer { if stage.alpha < 1 { g.endTransparencyLayer() } }
     g.setAlpha(c.opacity)
     if let inset = c.pictureInset {
       g.addPath(inset.shape.path(layout.visible))

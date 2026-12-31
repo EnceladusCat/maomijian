@@ -35,8 +35,19 @@ enum FootageLook {
   private static let blurRadius = 0.016
   private static let stretch = 0.025
 
-  static func image(_ image: CGImage, look: FootageFilter, amount: Double, exportVideo: Bool = false) -> CGImage {
-    guard amount > 0, look == .neon || look == .vhs || look == .edgeBlur else { return image }
+  static func image(_ image: CGImage, look: FootageFilter, amount: Double,
+                    exportVideo: Bool = false, edgesOnly: Bool = false) -> CGImage {
+    guard amount > 0 else { return image }
+    if look == .bokeh {
+      if edgesOnly { return edgeBlur(image, amount: amount, exportVideo: exportVideo, bokeh: true) }
+      let source = CIImage(cgImage: image)
+      let rect = source.extent
+      let output = aperture(source, radius: min(rect.width, rect.height) * 0.024 * amount)
+      return context.createCGImage(output, from: rect, format: .BGRA8, colorSpace: rgb, deferred: false)
+        ?? cpu.createCGImage(output, from: rect, format: .BGRA8, colorSpace: rgb)
+        ?? image
+    }
+    guard look == .neon || look == .vhs || look == .edgeBlur else { return image }
     if look == .edgeBlur { return edgeBlur(image, amount: amount, exportVideo: exportVideo) }
     let source = CIImage(cgImage: image)
     let result: CIImage
@@ -99,14 +110,31 @@ enum FootageLook {
       ?? softwareColor(image, look: look, amount: amount)
   }
 
-  private static func edgeBlur(_ image: CGImage, amount: Double, exportVideo: Bool) -> CGImage {
+  private static func aperture(_ source: CIImage, radius: CGFloat) -> CIImage {
+    // Keep the aperture bounded at high resolutions. Use the same sampling rule
+    // for export and preview, and extend the edges before filtering.
+    let scale = min(1, 18 / max(1, radius))
+    let input = source.clampedToExtent()
+    let small = scale == 1 ? input : input.applyingFilter("CILanczosScaleTransform",
+      parameters: [kCIInputScaleKey: scale, kCIInputAspectRatioKey: 1])
+    let blur = small.applyingFilter("CIBokehBlur", parameters: [
+      kCIInputRadiusKey: radius * scale, "inputRingAmount": 0.28,
+      "inputRingSize": 0.14, "inputSoftness": 0.24,
+    ])
+    return blur.transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+      .cropped(to: source.extent)
+  }
+
+  private static func edgeBlur(_ image: CGImage, amount: Double, exportVideo: Bool,
+                               bokeh: Bool = false) -> CGImage {
     let source = CIImage(cgImage: image)
     let rect = source.extent
     let radius = min(rect.width, rect.height) * blurRadius * amount
     // Filter before subsampling so fine strokes don't turn into speckles.
     let clamped = source.clampedToExtent()
     func blurred(_ spread: CGFloat) -> CIImage {
-      clamped.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: spread]).cropped(to: rect)
+      if bokeh { return aperture(source, radius: spread) }
+      return clamped.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: spread]).cropped(to: rect)
     }
     let displacement = stretch * amount
     if let blended = defocusBlend?.apply(extent: rect, roiCallback: { _, area in

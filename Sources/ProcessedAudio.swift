@@ -49,13 +49,13 @@ final class ProcessedAudio {
   }
   static func make(
     _ asset: AVURLAsset, track: AVAssetTrack, range: CMTimeRange, semitones: Double,
-    denoise: Double, cancelled: () -> Bool
+    denoise: Double, tempo: Double, cancelled: () -> Bool
   ) throws -> ProcessedAudio {
     let props = try asset.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
     let key =
-      "\(asset.url.standardizedFileURL.path)|\(props.fileSize ?? 0)|\(props.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(track.trackID)|\(range.start.seconds.bitPattern)|\(range.duration.seconds.bitPattern)|\(semitones.bitPattern)|\(denoise.bitPattern)"
+      "\(asset.url.standardizedFileURL.path)|\(props.fileSize ?? 0)|\(props.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(track.trackID)|\(range.start.seconds.bitPattern)|\(range.duration.seconds.bitPattern)|\(semitones.bitPattern)|\(denoise.bitPattern)|\(tempo)"
     if let cached = hit(key) { return cached }
-    let needsDenoise = denoise > 0
+    let needsFilter = denoise > 0 || tempo > 1
     let storage = try MediaScratch.shared.make(.caf)
     defer { withExtendedLifetime(storage) {} }
     let destination = storage.url
@@ -68,7 +68,7 @@ final class ProcessedAudio {
       throw EditError.message(L("无法读取音频格式。"))
     }
     let rawPCM =
-      !needsDenoise && original.mFormatID == kAudioFormatLinearPCM && original.mBytesPerFrame > 0
+      !needsFilter && original.mFormatID == kAudioFormatLinearPCM && original.mBytesPerFrame > 0
       && (original.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
     let settings: [String: Any] = [
       AVSampleRateKey: original.mSampleRate, AVNumberOfChannelsKey: Int(original.mChannelsPerFrame),
@@ -101,7 +101,7 @@ final class ProcessedAudio {
         let hz = format.mSampleRate
         if file == nil {
           sampleRate = hz
-          if !needsDenoise { format.mSampleRate *= pow(2, semitones / 12) }
+          if !needsFilter { format.mSampleRate *= pow(2, semitones / 12) }
           guard
             AudioFileCreateWithURL(
               destination as CFURL, kAudioFileCAFType, &format, .eraseFile, &file) == noErr
@@ -133,22 +133,23 @@ final class ProcessedAudio {
       AudioFileClose(outputFile)
       file = nil
     }
-    let outputFile = needsDenoise
-      ? try removeNoise(from: storage.url, sampleRate: sampleRate, strength: denoise,
-                        semitones: semitones, cancelled: cancelled)
+    let outputFile = needsFilter
+      ? try filterPCM(from: storage.url, sampleRate: sampleRate, strength: denoise,
+                        semitones: semitones, tempo: tempo, duration: range.duration.seconds,
+                        cancelled: cancelled)
       : storage
     let result = ProcessedAudio(storage: outputFile)
     let size = try? outputFile.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
     return size.map { remember(result, as: key, size: Int64($0)) } ?? result
   }
 
-  private static func removeNoise(
-    from input: URL, sampleRate: Double, strength: Double, semitones: Double, cancelled: () -> Bool
+  private static func filterPCM(
+    from input: URL, sampleRate: Double, strength: Double, semitones: Double, tempo: Double, duration: Double, cancelled: () -> Bool
   ) throws -> MediaScratch.File {
     guard !cancelled() else { throw EditError.message(L("音频处理已取消。")) }
     let helper = WebMImport.helper
     guard FileManager.default.isExecutableFile(atPath: helper.path) else {
-      throw EditError.message(L("无法找到本地去噪工具。"))
+      throw EditError.message(L("无法找到本地音频处理工具。"))
     }
     let output = try MediaScratch.shared.make(.caf)
     let log = try MediaScratch.shared.make(.log)
@@ -160,12 +161,29 @@ final class ProcessedAudio {
     let latency = 2 * Int(sampleRate / 80)
     let reduction = max(0.01, 30 * strength)
     let floor = -48 + 18 * strength
-    var filter = "apad=pad_len=\(latency),afftdn=nr=\(reduction):nf=\(floor):gs=5,"
-      + "atrim=start_sample=\(latency),asetpts=PTS-STARTPTS"
-    if semitones != 0 {
-      let newRate = Int((sampleRate * pow(2, semitones / 12)).rounded())
-      filter += ",asetrate=\(newRate)"
+    var stages: [String] = []
+    if strength > 0 {
+      stages.append("apad=pad_len=\(latency),afftdn=nr=\(reduction):nf=\(floor):gs=5,"
+        + "atrim=start_sample=\(latency),asetpts=PTS-STARTPTS")
     }
+    let newRate = Int((sampleRate * pow(2, semitones / 12)).rounded())
+    if semitones != 0 { stages.append("asetrate=\(newRate)") }
+    if tempo > 1 {
+      // Pitch first, then stretch to exactly the requested number of 48 kHz
+      // samples. Avoid a second spectral stretch in the system mixer.
+      stages.append("aresample=48000")
+      var remaining = tempo * sampleRate / Double(newRate)
+      var seconds = duration * sampleRate / Double(newRate)
+      while remaining > 1 {
+        // Larger atempo factors skip samples. Flush and trim each analysis window.
+        let step = min(2, remaining)
+        remaining /= step
+        seconds /= step
+        let count = max(1, Int((seconds * 48000).rounded()))
+        stages.append("apad=pad_len=9600,atempo=\(step),atrim=end_sample=\(count),asetpts=PTS-STARTPTS")
+      }
+    }
+    let filter = stages.joined(separator: ",")
     let process = Process()
     process.executableURL = helper
     process.arguments = [
@@ -183,7 +201,7 @@ final class ProcessedAudio {
     if cancelled() { throw EditError.message(L("音频处理已取消。")) }
     guard process.terminationStatus == 0 else {
       let details = (try? String(contentsOf: log.url, encoding: .utf8)) ?? ""
-      throw EditError.message(L("音频去噪失败。") + " " + String(details.suffix(500)))
+      throw EditError.message(L("音频处理失败。") + " " + String(details.suffix(500)))
     }
     return output
   }

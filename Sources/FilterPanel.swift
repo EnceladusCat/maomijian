@@ -69,6 +69,13 @@ struct FilterStackRows: View {
               edit(slot) { $0[$1].amount = value / 100 }
             }
           }
+          if filter.look == .bokeh {
+            let mixed = filters.contains { ($0.bokehEdgesOnly == true) != (filter.bokehEdgesOnly == true) }
+            Toggle(mixed ? L("仅模糊边缘 · 值不同") : L("仅模糊边缘"), isOn: Binding(
+              get: { !mixed && filter.bokehEdgesOnly == true },
+              set: { value in edit(slot) { $0[$1].bokehEdgesOnly = value ? true : nil } }))
+              .font(.caption)
+          }
           DisclosureGroup(L("缓入缓出")) {
             VStack(spacing: 6) {
               duration(L("缓入时长"), frames: filters.map(\.entryFrames)) { value in
@@ -207,6 +214,16 @@ private struct FilterSwatch: View {
         for (offset, color) in [(-2.0, Color.cyan), (2, Color.pink)] {
           let r = CGRect(x: 14 + offset, y: 7 + offset, width: 26, height: 21)
           context.stroke(Path(ellipseIn: r), with: .color(color), lineWidth: 2)
+        }
+      case .bokeh:
+        context.drawLayer { layer in
+          layer.addFilter(.blur(radius: 0.9))
+          for (disk, color) in [(CGRect(x: 3, y: 5, width: 18, height: 18), Color.cyan),
+                                (CGRect(x: 18, y: 13, width: 19, height: 19), Color.pink),
+                                (CGRect(x: 29, y: 2, width: 13, height: 13), Color.orange)] {
+            layer.fill(Path(ellipseIn: disk), with: .color(color.opacity(0.64)))
+            layer.stroke(Path(ellipseIn: disk), with: .color(color), lineWidth: 1.5)
+          }
         }
       case .edgeBlur:
         let center = CGPoint(x: rect.midX, y: rect.midY)

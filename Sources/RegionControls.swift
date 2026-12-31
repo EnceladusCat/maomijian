@@ -70,25 +70,9 @@ struct RegionControls: View {
                 xGuide = nil
                 yGuide = nil
               })
-          ForEach(0..<4, id: \.self) { corner in
-            let right = corner % 2 == 1
-            let bottom = corner >= 2
-            Circle().fill(.white).overlay(Circle().stroke(UI.deep, lineWidth: 1.2)).frame(
-              width: 9, height: 9
-            )
-            .frame(width: 18, height: 18).contentShape(Rectangle()).position(
-              x: right ? r.maxX : r.minX, y: bottom ? r.maxY : r.minY
-            )
-            .gesture(
-              DragGesture(minimumDistance: 0, coordinateSpace: .named("canvas")).onChanged { v in
-                let p = normalized(v.location, size)
-                let old = c.shape.fit(c.region, in: size)
-                let fixed = CGPoint(x: right ? old.minX : old.maxX, y: bottom ? old.minY : old.maxY)
-                let x = right ? max(fixed.x + 0.02, p.x) : min(fixed.x - 0.02, p.x)
-                let y = bottom ? max(fixed.y + 0.02, p.y) : min(fixed.y - 0.02, p.y)
-                draft = box(fixed, CGPoint(x: bound(x, 0, 1), y: bound(y, 0, 1)))
-              }.onEnded { _ in commit(c) })
-          }
+          AnnotationHandles(editor: e, original: c, shown: regionObject(c, rect), canvas: size) {
+            draft = $0?.region
+          }.id(c.id)
         }
       }
       CanvasGuides(x: xGuide, y: yGuide, canvas: size,
@@ -96,9 +80,10 @@ struct RegionControls: View {
     }.frame(width: size.width, height: size.height)
       .onChange(of: e.regionTool) { _ in draft = nil }
   }
-  private func commit(_ c: Clip) {
-    if let draft { e.edit(c.id) { $0.setRegion(shape.fit(draft, in: size)) } }
-    draft = nil
+  private func regionObject(_ c: Clip, _ rect: CGRect) -> CanvasObject {
+    var copy = c
+    copy.setRegion(rect)
+    return CanvasObject(clip: copy, frame: e.transport.frame, canvas: size, mediaSize: nil, style: nil)
   }
 }
 

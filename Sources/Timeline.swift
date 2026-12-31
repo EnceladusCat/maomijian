@@ -89,13 +89,31 @@ private struct AlignmentLine: View {
     }.allowsHitTesting(false).accessibilityHidden(true)
   }
 }
+enum TimelineWheel {
+  static func pan(x: Double, y: Double, precise: Bool, shift: Bool, verticalOverflow: Bool) -> Double? {
+    let horizontal = abs(x) > abs(y)
+    guard horizontal || shift || !precise || !verticalOverflow else { return nil }
+    let delta = horizontal ? x : y
+    return delta == 0 ? nil : -delta * (precise ? 1 : 54)
+  }
+
+  static func zoomed(_ zoom: Double, first: Double, x: Double, width: Double, total: Double,
+                     factor: Double) -> (zoom: Double, first: Double) {
+    let next = bound(zoom * factor, 1, max(1, 32 * total / width))
+    let oldPer = bound(width / total * zoom, 0.0001, 32)
+    let newPer = bound(width / total * next, 0.0001, 32)
+    let anchor = first + x / oldPer
+    return (next, bound(anchor - x / newPer, 0, max(0, total - width / newPer)))
+  }
+}
+
 struct Timeline: View {
   @ObservedObject var e: Editor
   @ObservedObject var waveforms: WaveformStore
   @State private var draft: TimelineSelection?
   @State private var fixedBoundary: Int?
   @State private var scrubbing = false
-  @State private var groupOffset: CGFloat = 0
+  @State private var groupOffset = SelectionDrag()
   @StateObject private var alignment = AlignmentState()
   @Binding var zoom: Double
   @Binding var first: Double
@@ -258,7 +276,7 @@ struct Timeline: View {
             Needle(t: e.transport, first: left, per: per, ruler: true).allowsHitTesting(false)
             TimelineBand(selection: draft ?? e.timeSelection, first: left, per: per, ruler: true)
           }.contentShape(Rectangle()).gesture(rulerGesture(left: left, per: per))
-            .help(L("按住 Shift 在时间尺上拖选"))
+            .help(L("滚轮平移，⌘ + 滚轮缩放，Shift + 拖动选区"))
             .overlay(alignment: .topLeading) {
               ForEach(e.p.timelineMarkers.filter { Double($0.frame) >= left && Double($0.frame) <= left + seen }) { marker in
                 Image(systemName: "bookmark.fill").font(.system(size: 10)).foregroundStyle(UI.buttonTint)
@@ -323,6 +341,31 @@ struct Timeline: View {
         }
       }.background(UI.panel)
         .background {
+          let trackHeight = lanes.reduce(0.0) { $0 + ClipLane.rowHeight($1.track.kind) + 1 }
+          let overflow = trackHeight > geo.size.height - toolbarHeight - 22 - panHeight
+          ScrollSurface { event, point in
+            let precise = event.hasPreciseScrollingDeltas
+            let dx = precise ? event.scrollingDeltaX : event.deltaX
+            let dy = precise ? event.scrollingDeltaY : event.deltaY
+            if event.modifierFlags.contains(.command), dy != 0 {
+              guard event.momentumPhase.isEmpty else { return true }
+              let factor = exp(bound(dy * (precise ? 0.008 : 0.2), -0.5, 0.5))
+              let next = TimelineWheel.zoomed(zoom, first: first, x: bound(point.x, 0, width),
+                                              width: width, total: total, factor: factor)
+              zoom = next.zoom
+              first = next.first
+              return true
+            }
+            guard limit > 0.5, let delta = TimelineWheel.pan(x: dx, y: dy, precise: precise,
+              shift: event.modifierFlags.contains(.shift), verticalOverflow: overflow) else { return false }
+            first = bound(min(first, limit) + delta / per, 0, limit)
+            return true
+          }
+          .padding(.leading, head).padding(.trailing, 12)
+          .padding(.top, toolbarHeight).padding(.bottom, panHeight)
+          .accessibilityHidden(true)
+        }
+        .background {
           GeometryReader { timeline in
             let rect = timeline.frame(in: .named(DropBandKey.coordinateSpace))
             let target = CGRect(x: rect.minX + head, y: rect.minY + toolbarHeight,
@@ -357,12 +400,12 @@ private struct TimelineLaneContents: View {
   let first: Double, per: Double, seen: Double, width: Double
   let viewport: CGRect
   let marqueeSpace: String
-  @Binding var groupOffset: CGFloat
+  @Binding var groupOffset: SelectionDrag
   let showAlignment: (Int?) -> Void
 
-  private var movedFirst: Double { first - groupOffset / per }
+  private var movedFirst: Double { first - groupOffset.offset / per }
   private var visible: [TimelineLayout.Piece] {
-    entry.visible(in: (first - 2 / per)...(first + seen), selected: selected, shift: groupOffset / per)
+    entry.visible(in: (first - 2 / per)...(first + seen), selected: selected, shift: groupOffset.offset / per, edge: groupOffset.edge)
   }
   private var seams: [Project.Join] {
     entry.joins.filter { join in
@@ -370,7 +413,7 @@ private struct TimelineLaneContents: View {
       let afterMoves = selected.contains(join.after.id)
       let origin = beforeMoves && afterMoves ? movedFirst : first
       let range = join.range
-      return (groupOffset == 0 || beforeMoves == afterMoves)
+      return (groupOffset.offset == 0 || (!beforeMoves && !afterMoves) || (groupOffset.edge == 0 && beforeMoves == afterMoves))
         && Double(range.upperBound) >= origin && Double(range.lowerBound) <= origin + seen
         && (join.active || Double(min(join.before.length, join.after.length)) * per >= 15)
     }
@@ -422,7 +465,6 @@ private struct TimelineLaneContents: View {
 
   private func edgeMarkers(_ piece: TimelineLayout.Piece) -> some View {
     let clip = piece.clip
-    let origin = selected.contains(clip.id) ? movedFirst : first
     return ForEach(ClipEnd.allCases, id: \.self) { side in
       if let effect = clip.effect(at: side),
         let range = e.timelineLayout.groupTransitionEdges.range(of: clip, at: side)
@@ -431,7 +473,7 @@ private struct TimelineLaneContents: View {
           editor: e, target: .edge(EdgeTarget(clipID: clip.id, end: side)),
           effect: effect, range: range, anchor: side == .head ? clip.start : clip.end,
           title: LKey(side.rawValue) + L("转场 ") + piece.name,
-          first: origin, per: per, width: width)
+          first: selected.contains(clip.id) && groupOffset.edge != (side == .head ? 1 : -1) ? movedFirst : first, per: per, width: width)
       }
     }
   }

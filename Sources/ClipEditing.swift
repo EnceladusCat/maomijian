@@ -1,8 +1,8 @@
 import Foundation
 
 struct TimelineClipboard: Codable {
-  let clips: [Clip]
-  let assets: [Media]
+  var clips: [Clip]
+  var assets: [Media]
 
   private let origin: Int?
 
@@ -46,7 +46,7 @@ struct TimelineClipboard: Codable {
       next.asset = clip.asset.flatMap { mediaIDs[$0] }
       next.audioLink = clip.audioLink.flatMap { newFamilies[$0] }
       if let source = next.audioVisualization?.source {
-        if let copied = newFamilies[source] {
+        if let copied = newFamilies[source] ?? clipIDs[source] {
           next.audioVisualization?.source = copied
         } else {
           next.audioVisualization?.source = existingFamilies.contains(source) ? source : nil
@@ -117,6 +117,8 @@ extension Clip {
     angle = source.angle
     opacity = source.opacity
     if supportsMotion && source.supportsMotion {
+      stages = source.stages
+      if kind == .text && source.kind == .text { headline = source.headline }
       motion = source.motion
       motionFrames = source.motionFrames
       motionContinuous = source.motionContinuous

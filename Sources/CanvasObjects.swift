@@ -276,3 +276,87 @@ extension Editor {
     }
   }
 }
+
+extension CanvasObject {
+  // Always measure the gesture from the original clip, in its rotated local axes.
+  func resizing(x dx: CGFloat, y dy: CGFloat, by delta: CGSize, canvas: CGSize, locked: Bool) -> Clip {
+    let t = transform
+    guard canvas.width > 0, canvas.height > 0, abs(t.a * t.d - t.b * t.c) > 0.00001,
+          moveScale > 0.0001 else { return clip }
+    let local = delta.applying(t.inverted())
+    let box = path.boundingBoxOfPath
+    let w = box.width, h = box.height
+    guard w > 0, h > 0 else { return clip }
+    let region = clip.kind.isRegion
+    let maxW = region ? (dx > 0 ? canvas.width - box.minX : box.maxX) : 2 * canvas.width
+    let maxH = region ? (dy > 0 ? canvas.height - box.minY : box.maxY) : 2 * canvas.height
+    let minW = canvas.width * 0.01, minH = canvas.height * 0.01
+    var width = dx == 0 ? w : bound(w + dx * local.width, minW, maxW)
+    var height = dy == 0 ? h : bound(h + dy * local.height, minH, maxH)
+    if dx != 0 && dy != 0 && (locked || (region && clip.shape != .rectangle)) {
+      let factor = 1 + (dx * local.width * w + dy * local.height * h) / (w*w + h*h)
+      let minimum = max(minW / w, minH / h)
+      let maximum = min(maxW / w, maxH / h)
+      guard minimum <= maximum else { return clip }
+      let scale = bound(factor, minimum, maximum)
+      width = w * scale
+      height = h * scale
+    }
+    let shift = CGSize(width: dx * (width - w) / 2, height: dy * (height - h) / 2).applying(t)
+    var result = clip
+    result.w = bound(width / canvas.width, 0.01, 2)
+    result.h = bound(height / canvas.height, 0.01, 2)
+    result.x = bound((region ? box.midX / canvas.width : clip.x) + shift.width / (canvas.width * moveScale), 0, 1)
+    result.y = bound((region ? box.midY / canvas.height : clip.y) + shift.height / (canvas.height * moveScale), 0, 1)
+    if (clip.kind == .text || clip.kind == .timer), var font = clip.textAppearance, dy != 0 {
+      let size = font.size * (height / h)
+      guard size.isFinite else { return clip }
+      font.size = max(8, size)
+      result.textAppearance = font
+    }
+    return result
+  }
+}
+
+struct AnnotationHandles: View {
+  let editor: Editor
+  let original: Clip
+  let shown: CanvasObject
+  let canvas: CGSize
+  let update: (Clip?) -> Void
+  @State private var start: CanvasObject?
+
+  var body: some View {
+    let box = shown.path.boundingBoxOfPath
+    let square = original.kind.isRegion && original.shape != .rectangle
+    ForEach(0..<9, id: \.self) { i in
+      let x = CGFloat(i % 3 - 1), y = CGFloat(i / 3 - 1)
+      let corner = x != 0 && y != 0
+      if corner || (!square && ((x == 0 && y != 0 && box.width > 58) || (y == 0 && x != 0 && box.height > 58))) {
+        let point = CGPoint(x: box.midX + x * box.width / 2, y: box.midY + y * box.height / 2)
+        Circle().fill(corner ? Color.white : UI.accent).overlay(Circle().stroke(UI.deep, lineWidth: 1))
+          .frame(width: corner ? 10 : 8, height: corner ? 10 : 8)
+          .frame(width: 24, height: 24).contentShape(Rectangle())
+          .position(point.applying(shown.transform))
+          .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("canvas"))
+            .onChanged { value in
+              if start == nil { start = shown }
+              let next = resized(x, y, value.translation)
+              update(next)
+              editor.previewCanvas(next)
+            }.onEnded { value in
+              editor.commitCanvas(resized(x, y, value.translation))
+              start = nil
+              update(nil)
+            })
+          .accessibilityLabel(L("标注缩放手柄"))
+      }
+    }
+  }
+
+  private func resized(_ x: CGFloat, _ y: CGFloat, _ delta: CGSize) -> Clip {
+    let proportional = original.kind == .text || original.kind == .timer
+    return (start ?? shown).resizing(x: x, y: y, by: delta, canvas: canvas,
+      locked: proportional || NSEvent.modifierFlags.contains(.shift))
+  }
+}

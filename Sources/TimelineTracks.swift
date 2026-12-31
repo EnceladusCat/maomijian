@@ -56,7 +56,7 @@ struct TimelineLayout {
       return lower
     }
 
-    func visible(in viewport: ClosedRange<Double>, selected: Set<UUID>, shift: Double) -> [Piece] {
+    func visible(in viewport: ClosedRange<Double>, selected: Set<UUID>, shift: Double, edge: Int = 0) -> [Piece] {
       let regular = candidates(in: viewport)
       if shift == 0 {
         return regular.compactMap { index in
@@ -64,7 +64,9 @@ struct TimelineLayout {
           return Double(piece.clip.end) >= viewport.lowerBound ? piece : nil
         }
       }
-      let shifted = (viewport.lowerBound - shift)...(viewport.upperBound - shift)
+      let lower = viewport.lowerBound - (edge == 0 ? shift : max(0, shift))
+      let upper = viewport.upperBound - (edge == 0 ? shift : min(0, shift))
+      let shifted = lower...upper
       let moved = candidates(in: shifted)
       // Keep painting and overlapping-clip hit testing in the original lane order.
       var indices = IndexSet(integersIn: regular)
