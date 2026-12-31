@@ -32,7 +32,9 @@ def model_session(path):
     options.intra_op_num_threads = min(4, os.cpu_count() or 1)
     options.inter_op_num_threads = 1
     options.log_severity_level = 3
-    return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+    from maomi_weights import model_file
+    with model_file(path) as source_path:
+        return ort.InferenceSession(source_path, sess_options=options, providers=["CPUExecutionProvider"])
 
 
 def caf_header(samples):

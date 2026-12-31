@@ -690,6 +690,9 @@ struct Clip: Identifiable, Codable, Equatable {
   var stages: StageMotion?
   var headline: Headline?
   var motion = Motion.none
+  var keys: KeyTracks?
+  var screenLock: Bool?
+  var motionTiming: MotionTiming?
   var motionFrames = 15
   var motionContinuous: Bool?
   var shakeAmplitude: Double?
@@ -709,7 +712,7 @@ struct Clip: Identifiable, Codable, Equatable {
   var unmodifiedFullFrame: Bool {
     kind == .video && x == 0.5 && y == 0.5 && angle == 0 && opacity == 1 && displayScale == 1
       && sourceCrop == nil && visualBorder == nil && pictureInset == nil && filters.isEmpty
-      && motion == .none && entranceFrames == 0 && stages?.active != true
+      && motion == .none && entranceFrames == 0 && stages?.active != true && keys?.empty != false
   }
   mutating func setSlide(_ frames: Int) {
     if motion == .slide { motion = .none }
@@ -733,8 +736,9 @@ struct Clip: Identifiable, Codable, Equatable {
       result.y += offset.y * size.height
     }
     if motion == .shake {
+      let age = Double(max(0, frame - start - (motionTiming?.first ?? 0)))
       let t = age / Double(max(1, motionFrames))
-      let envelope = motionContinuous == true ? 1 : max(0, 1 - t)
+      let envelope = motionTiming?.envelope(frame-start) ?? (motionContinuous == true ? 1 : max(0, 1 - t))
       let xPhase = shakeFrequency.map { age / Double(fps) * $0 * 2 * .pi } ?? (t * .pi * 8)
       let yPhase = shakeFrequency == nil ? t * .pi * 10 : xPhase * 1.25
       let amplitude = shakeAmplitude ?? 0.018
@@ -868,6 +872,7 @@ struct CaptionPreset: Identifiable, Codable, Equatable {
   }
 }
 struct Project: Codable, Equatable {
+  var camera: KeyTracks?
   var captionStyle: CaptionStyle?
   var captionTerms: String?
   var captionGlossary: String?
@@ -919,7 +924,7 @@ struct Project: Codable, Equatable {
   }
   func checked() throws -> Project {
     let media = mediaByID
-    guard version == 1, media.count == assets.count,
+    guard version == 1, camera?.valid != false, media.count == assets.count,
       Set(clips.map(\.id)).count == clips.count
     else { throw EditError.message(L("工程版本或素材编号无效。")) }
     if let markers {
@@ -947,7 +952,7 @@ struct Project: Codable, Equatable {
         (0...1).contains(c.denoise),
         (0...maxFrames).contains(c.entryFrames), (0...maxFrames).contains(c.exitFrames),
         (0...64).contains(c.lensBorderWidth ?? Clip.defaultLensBorderWidth),
-        (0...300).contains(c.entranceFrames), (1...300).contains(c.motionFrames),
+        (0...300).contains(c.entranceFrames), (1...300).contains(c.motionFrames), c.motionTiming?.valid != false, c.keys?.valid != false,
         c.shakeAmplitude.map({ (0...0.1).contains($0) }) != false,
         c.shakeFrequency.map({ (0.1...12).contains($0) }) != false,
         (0...1).contains(c.bounceAmount), c.motion != .bounce || c.supportsMotion,
@@ -1008,6 +1013,16 @@ struct Project: Codable, Equatable {
       for id in crossing { _ = cut(id, at: boundary) }
     }
     clips.removeAll { $0.start >= start && $0.end <= end }
+    if ripple, var track = camera {
+      for (channel, row) in track.lanes {
+        track.lanes[channel] = row.filter { $0.frame < start || $0.frame >= end }.map {
+          var k = $0
+          if k.frame >= end { k.frame -= end-start }
+          return k
+        }
+      }
+      camera = track
+    }
     let remaining = Set(clips.map(\.id))
     for i in clips.indices {
       if ripple && clips[i].start >= end { clips[i].start -= end - start }

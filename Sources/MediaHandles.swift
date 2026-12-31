@@ -15,16 +15,21 @@ struct MediaHandles: View {
   @State private var yGuide: CanvasMove.Guide?
   private let coordinate = CoordinateSpace.named("canvas")
 
+  private var viewTransform: CGAffineTransform {
+    clip.pinnedToScreen ? .identity : editor.p.cameraTransform(frame,size:canvas,active:editor.p.clips)
+  }
   private var audioLevel: Double { editor.audioMotionLevel(for: clip, at: frame) }
 
   var body: some View {
     let edit = draft ?? scaling.draft.flatMap { $0.id == clip.id ? $0 : nil } ?? clip
     let geometry = VisualGeometry(clip: edit, canvas: canvas, aspect: aspect)
     let box = geometry.visible
-    let placement = edit.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)
-    let pivot = placement.center
-    let degrees = edit.angle
-    let transform = placement.transform(degrees: degrees)
+    let sampled = edit.keyed(at:frame)
+    let placement = sampled.placement(at: frame, canvas: canvas, geometry: geometry, audioLevel: audioLevel)
+    let view = viewTransform
+    let pivot = placement.center.applying(view)
+    let degrees = sampled.angle
+    let transform = placement.transform(degrees: degrees).concatenating(view)
 
     ZStack(alignment: .topLeading) {
       if cropping {
@@ -38,7 +43,7 @@ struct MediaHandles: View {
       InsetSelectionOutline(shape: edit.pictureInset?.shape)
         .stroke(cropping ? .white : UI.accent, lineWidth: 1.3)
         .background(.white.opacity(0.001)).contentShape(Rectangle())
-        .frame(width: box.width * placement.scaleX, height: box.height * placement.scaleY)
+        .frame(width: box.width * placement.scaleX * view.a, height: box.height * placement.scaleY * view.a)
         .rotationEffect(.degrees(degrees))
         .position(CGPoint(x: box.midX, y: box.midY).applying(transform))
         .allowsHitTesting(!cropping)
@@ -47,7 +52,7 @@ struct MediaHandles: View {
             .onChanged { value in
               if move == nil {
                 let item = CanvasObject(clip: clip, frame: frame, canvas: canvas,
-                                        mediaSize: CGSize(width: aspect, height: 1), style: nil, audioLevel: audioLevel)
+                                        mediaSize: CGSize(width: aspect, height: 1), style: nil, audioLevel: audioLevel, camera:view)
                 move = CanvasMove(item: item, canvas: canvas, neighbors: editor.canvasObjects(at: frame, size: canvas))
               }
               guard let result = move?.translated(by: value.translation, snapping: editor.snapCanvas) else { return }
@@ -112,6 +117,7 @@ struct MediaHandles: View {
     p.applying(CGAffineTransform(rotationAngle: degrees * .pi / 180))
   }
   private func resized(index: Int, translation: CGSize) -> Clip {
+    let translation = CGSize(width:translation.width/viewTransform.a,height:translation.height/viewTransform.a)
     if cropping { return resizedCrop(index: index, translation: translation) }
     return clip.resizedFromCorner(index, by: translation, canvas: canvas, aspect: aspect, frame: frame,
                                   audioLevel: audioLevel)

@@ -147,9 +147,9 @@ extension Editor {
     selected = nil
     timeSelection = selection
   }
-  func markTime(start: Bool) {
+  func markTime(start: Bool, at frame: Int? = nil) {
     var next = timeSelection
-    next.mark(transport.frame, isStart: start)
+    next.mark(frame ?? transport.frame, isStart: start)
     selectTime(next)
     status = start ? L("已设入点，按 O 设置出点") : L("已设出点，按 I 设置入点")
     if let range = next.range { status = L("选区时长 ") + tc(range.count) }

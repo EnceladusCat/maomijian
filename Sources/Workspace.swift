@@ -336,6 +336,9 @@ struct Preview: View {
                 ).frame(width: w, height: h)
               }
             }
+            .overlay {
+              if e.framing { CameraFraming(e:e,size:canvasSize).frame(width:w,height:h) }
+            }
             .coordinateSpace(name: "canvas")
             .position(
               x: geo.size.width / 2 + pan.width + panGesture.width,
@@ -347,7 +350,7 @@ struct Preview: View {
             EmptyWorkspaceMenu(e: e, recent: e.recentProjects)
               .padding(.horizontal, 14).padding(.vertical, 6)
           }
-          if hand && drawing == nil && colorPick == nil && regionTool == nil {
+          if hand && !e.framing && drawing == nil && colorPick == nil && regionTool == nil {
             Color.white.opacity(0.001).contentShape(Rectangle())
               .gesture(
                 DragGesture(minimumDistance: 0).updating($panGesture) { value, state, _ in
@@ -420,7 +423,7 @@ struct Preview: View {
   }
 }
 private struct CanvasControls: View {
-  let e: Editor
+  @ObservedObject var e: Editor
   @ObservedObject var t: Transport
   let size: CGSize
   let hand: Bool
@@ -473,7 +476,8 @@ private struct CanvasControls: View {
     {
       let object = CanvasObject(clip: draft?.id == c.id ? draft ?? c : c, frame: t.frame, canvas: size,
                                 mediaSize: nil, style: captionStyle,
-                                audioLevel: e.audioMotionLevel(for: c, at: t.frame))
+                                audioLevel: e.audioMotionLevel(for: c, at: t.frame),
+                                camera: e.p.cameraTransform(t.frame,size:size,active:e.p.clips))
       Path(object.path)
       .applying(object.transform)
       .stroke(UI.accent, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))

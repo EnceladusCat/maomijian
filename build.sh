@@ -13,4 +13,7 @@ bash "$src/Scripts/bundle-audio8.sh" "$src" "$(cd "$dest/Contents/Resources/Audi
 bash "$src/Scripts/bundle-realplksr.sh" "$(cd "$dest/Contents/Resources/RealPLKSR" && pwd)"
 bash "$src/Scripts/bundle-m4a.sh" "$(cd "$dest/Contents" && pwd)"
 bash "$src/Scripts/bundle-vocal-separation.sh" "$dest/Contents/Resources/VocalSeparation"
+if [[ "$(uname -m)" == arm64 ]]; then
+  bash "$src/Scripts/slim-runtime.sh" "$dest/Contents/Resources"
+fi
 codesign --force --sign - "$dest"

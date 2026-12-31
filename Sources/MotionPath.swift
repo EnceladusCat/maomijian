@@ -103,10 +103,19 @@ struct LinearMotion: Codable, Equatable {
 
 extension Clip {
   func pathProgress(at frame: Int) -> Double {
-    length <= 1 ? 0 : bound(Double(frame - start) / Double(length - 1), 0, 1)
+    if let motionTiming { return motionTiming.progress(frame-start) }
+    return length <= 1 ? 0 : bound(Double(frame - start) / Double(length - 1), 0, 1)
   }
 
   mutating func trimTravel(from original: Clip, to range: Range<Int>) {
+    keys?.trim(range.lowerBound-original.start,length:range.count)
+    if var timing = original.motionTiming {
+      let shift = range.lowerBound - original.start
+      timing.first -= shift
+      timing.last -= shift
+      motionTiming = timing
+      return
+    }
     let first = original.pathProgress(at: range.lowerBound)
     let last = original.pathProgress(at: range.upperBound - 1)
     motionPath = original.motionPath?.portion(from: first, through: last)

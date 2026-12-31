@@ -38,7 +38,9 @@ def predict_image(model, rgb, progress):
     # instead of letting ONNX Runtime use all available CPUs.
     options.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 4) - 2))
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    session = ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
+    from maomi_weights import model_file
+    with model_file(model) as source_path:
+        session = ort.InferenceSession(source_path, options, providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
     xs, ys = starts(width), starts(height)
     total = len(xs) * len(ys)

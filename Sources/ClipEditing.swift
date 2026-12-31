@@ -117,10 +117,13 @@ extension Clip {
     angle = source.angle
     opacity = source.opacity
     if supportsMotion && source.supportsMotion {
+      keys = source.keys
+      screenLock = source.screenLock
       stages = source.stages
       if kind == .text && source.kind == .text { headline = source.headline }
       motion = source.motion
       motionFrames = source.motionFrames
+      motionTiming = source.motionTiming
       motionContinuous = source.motionContinuous
       shakeAmplitude = source.shakeAmplitude
       shakeFrequency = source.shakeFrequency

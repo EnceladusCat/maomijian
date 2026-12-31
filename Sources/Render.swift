@@ -456,6 +456,8 @@ final class FramePainter {
     let text: String
     let waiting: Bool
     let spoken: CaptionSpeechHighlight
+    let color: String
+    let number: Double?
     let image: CGImage
     var lastFrame: Int
     var access: UInt64
@@ -555,7 +557,8 @@ final class FramePainter {
     lock.lock()
     defer { lock.unlock() }
     artworkAccess &+= 1
-    if let cached = artworks[key], cached.text == text, cached.waiting == waitingForReveal, cached.spoken == spoken {
+    if let cached = artworks[key], cached.text == text, cached.waiting == waitingForReveal, cached.spoken == spoken,
+      cached.color == c.color, cached.number == c.editorial?.value {
       artworks[key]?.lastFrame = frame
       artworks[key]?.access = artworkAccess
       return cached.image
@@ -565,7 +568,7 @@ final class FramePainter {
     guard let result = artwork(drawing, size: size, style: project.captionStyle,
                                waitingForReveal: waitingForReveal, localFrame: frame - c.start) else { return nil }
     let entry = ArtworkEntry(text: text, waiting: waitingForReveal, spoken: spoken,
-                             image: result, lastFrame: frame, access: artworkAccess)
+                             color:c.color, number:c.editorial?.value, image: result, lastFrame: frame, access: artworkAccess)
     if let old = artworks.removeValue(forKey: key) { artworkBytes -= old.cost }
     while artworks.count >= 48 || artworkBytes + entry.cost > Self.artworkBudget {
       let full = artworks.count >= 48
@@ -740,6 +743,32 @@ final class FramePainter {
   func paint(
     _ g: CGContext, frame: Int, active: [Clip], sourceForCanvas source: (UUID, CGSize) -> Picture?
   ) {
+    guard project.camera != nil else {
+      paintContent(g,frame:frame,active:active,source:source)
+      return
+    }
+    let world = active.filter { !$0.pinnedToScreen }
+    let view = project.cameraTransform(frame,size:size,active:world)
+    let rect = CGRect(origin:.zero,size:size)
+    g.saveGState()
+    g.clip(to:rect)
+    let flip = CGAffineTransform(translationX:0,y:size.height).scaledBy(x:1,y:-1)
+    g.concatenate(flip.concatenating(view).concatenating(flip))
+    // A lens samples pixels already on its canvas. Capture before the camera transform.
+    if !view.isIdentity, world.contains(where: { $0.kind == .zoom }),
+       let surface = bitmap(Int(size.width),Int(size.height)) {
+      paintContent(surface,frame:frame,active:world,source:source)
+      if let image = surface.makeImage() { g.draw(image,in:rect) }
+    } else {
+      paintContent(g,frame:frame,active:world,source:source)
+    }
+    g.restoreGState()
+    let fixed = active.filter { $0.pinnedToScreen }
+    if !fixed.isEmpty { paintContent(g,frame:frame,active:fixed,overlay:true,source:source) }
+  }
+
+  private func paintContent(_ g: CGContext, frame: Int, active: [Clip], overlay: Bool = false,
+                            source: (UUID, CGSize) -> Picture?) {
     // Replace each affected track slot by one composited layer. Other tracks
     // are painted exactly once in their normal order, even during two overlaps.
     var layers = [UUID: LayerTransition]()
@@ -759,7 +788,7 @@ final class FramePainter {
       guard consumed.isDisjoint(with: ids) else { continue }
       let outgoing = holdingArtwork(active.filter { beforeIDs.contains($0.id) }, atEdge: beforeMembers)
       let entering = holdingArtwork(active.filter { afterIDs.contains($0.id) }, atEdge: afterMembers)
-      if previous.unmodifiedFullFrame && incoming.unmodifiedFullFrame
+      if !overlay && previous.unmodifiedFullFrame && incoming.unmodifiedFullFrame
         && active.allSatisfy({ $0.kind == .caption || ids.contains($0.id) }) {
         paintTransition(incoming.transitionStyle, at: frame, progress: progress, outgoing: outgoing,
                         entering: entering, in: g, source: source)
@@ -786,7 +815,7 @@ final class FramePainter {
         before: edge.side == .tail ? parts : [], after: edge.side == .head ? parts : [], edge: edge.side)
     }
     let visible = consumed.isEmpty ? active : active.filter { !consumed.contains($0.id) || layers[$0.id] != nil }
-    paintScene(g, frame: frame, active: visible, layers: layers, source: source)
+    paintScene(g, frame: frame, active: visible, layers: layers, overlay:overlay, source: source)
   }
 
   private func backToFront(_ clips: [Clip]) -> [Clip] {
@@ -1019,6 +1048,7 @@ final class FramePainter {
     let W = size.width
     let H = size.height
     let sample = bound(frame, c.start, c.end - 1)
+    let c = c.keyed(at:sample)
     let stage = c.stagePose(sample)
     guard stage.alpha > 0, stage.reveal > 0 else { return }
     let placement = c.placement(at: sample, canvas: size, captionStyle: project.captionStyle,
@@ -1108,7 +1138,7 @@ final class FramePainter {
     if layered { g.beginTransparencyLayer(auxiliaryInfo: nil) }
     if let source {
       let image = filteredImage(source, clipID: clip.id, filters: filters,
-                                cacheable: decorations && base != nil && progress >= 1 && stable,
+                                cacheable: decorations && base != nil && clip.keys == nil && progress >= 1 && stable,
                                 variant: spec.textureVariant(at: frame - clip.start))
       g.draw(image, in: rect)
     } else {
@@ -1206,6 +1236,7 @@ final class FramePainter {
   private func paintFootage(_ c: Clip, picture p: Picture, frame: Int, in g: CGContext, decorations: Bool = true) {
     g.saveGState()
     defer { g.restoreGState() }
+    let c = c.keyed(at:frame)
     let stage = c.stagePose(frame)
     guard stage.alpha > 0, stage.reveal > 0 else { return }
     let (filters, stable) = sampledFilters(c, at: frame)
@@ -1313,14 +1344,14 @@ final class FramePainter {
 
   private func paintScene(
     _ g: CGContext, frame: Int, active: [Clip], layers: [UUID: LayerTransition] = [:],
-    isolated: Bool = false, source: (UUID, CGSize) -> Picture?
+    isolated: Bool = false, overlay: Bool = false, source: (UUID, CGSize) -> Picture?
   ) {
     let W = size.width
     let H = size.height
     let r = CGRect(origin: .zero, size: size)
     g.saveGState()
     defer { g.restoreGState() }
-    if !isolated {
+    if !isolated && !overlay {
       g.setFillColor(ink(project.background))
       g.fill(r)
     }

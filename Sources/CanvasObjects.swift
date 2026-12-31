@@ -11,15 +11,17 @@ struct CanvasObject {
   }
 
   init(
-    clip: Clip, frame: Int, canvas: CGSize, mediaSize: CGSize?, style: CaptionStyle?, audioLevel: Double = 0
+    clip: Clip, frame: Int, canvas: CGSize, mediaSize: CGSize?, style: CaptionStyle?, audioLevel: Double = 0, camera: CGAffineTransform = .identity
   ) {
     self.clip = clip
+    let clip = clip.keyed(at:frame)
+    let camera = clip.pinnedToScreen ? CGAffineTransform.identity : camera
     if clip.kind.isRegion {
       let box = clip.shape.fit(clip.region, in: canvas).applying(
         CGAffineTransform(scaleX: canvas.width, y: canvas.height))
       path = clip.shape.path(box)
-      transform = .identity
-      moveScale = 1
+      transform = camera
+      moveScale = camera.a
       return
     }
     let layout = clip.kind == .video ? VisualGeometry(clip: clip, canvas: canvas,
@@ -34,8 +36,8 @@ struct CanvasObject {
       path = clip.kind == .ellipse ? CGPath(ellipseIn: visible, transform: nil)
         : CGPath(rect: visible, transform: nil)
     }
-    transform = placement.transform(degrees: clip.angle)
-    moveScale = placement.anchorsToCanvas ? placement.scaleX : 1
+    transform = placement.transform(degrees: clip.angle).concatenating(camera)
+    moveScale = (placement.anchorsToCanvas ? placement.scaleX : 1)*camera.a
   }
 
   func contains(_ point: CGPoint) -> Bool {
@@ -73,9 +75,10 @@ extension Editor {
         + layers.filter { $0.kind.isArt && !$0.kind.isRegion && $0.kind != .caption }
         + layers.filter { $0.kind == .video && $0.pictureInset == nil }
     }
+    let camera = p.cameraTransform(frame,size:size,active:active)
     return ordered.map { clip in
       CanvasObject(clip: clip, frame: frame, canvas: size, mediaSize: clip.asset.flatMap { mediaSizes[$0] },
-                   style: p.captionStyle, audioLevel: audioMotionLevel(for: clip, at: frame))
+                   style: p.captionStyle, audioLevel: audioMotionLevel(for: clip, at: frame),camera:camera)
     }
   }
 }

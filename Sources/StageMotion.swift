@@ -81,6 +81,17 @@ extension Clip {
   }
   func placement(at frame: Int, canvas: CGSize, geometry: VisualGeometry? = nil,
                  captionStyle: CaptionStyle? = nil, audioLevel: Double = 0) -> ClipPlacement {
+    var pose = stagedPlacement(at:frame, canvas:canvas, geometry:geometry, captionStyle:captionStyle, audioLevel:audioLevel)
+    if let keys {
+      let local = bound(frame-start,0,length-1)
+      let scale = keys.sample(.scale,local)/100
+      pose.scaleX *= scale * keys.sample(.width,local)/100
+      pose.scaleY *= scale * keys.sample(.height,local)/100
+    }
+    return pose
+  }
+  private func stagedPlacement(at frame: Int, canvas: CGSize, geometry: VisualGeometry?,
+                 captionStyle: CaptionStyle?, audioLevel: Double) -> ClipPlacement {
     let base = basePlacement(at: frame, canvas: canvas, geometry: geometry, captionStyle: captionStyle, audioLevel: audioLevel)
     guard stages != nil else { return base }
     let p = stagePose(frame)

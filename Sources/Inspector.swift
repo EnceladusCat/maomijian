@@ -567,18 +567,26 @@ struct Inspector: View {
       Divider()
     }
     if c.kind.isMedia { Text(e.p.name(c)).lineLimit(2).foregroundStyle(UI.muted) }
+    HStack(spacing: 4) {
     NumberRow(
       label: L("开始时间"), value: Double(c.start) / 30, range: 0...Double(maxFrames - c.length) / 30,
       unit: L("秒"), precision: 3
     ) { e.move(c, by: Int(($0 * 30).rounded()) - c.start, edge: 0) }
+    Button { e.pickClipEdge(c,end:false) } label: { Image(systemName:"scope") }
+      .buttonStyle(QuietButton()).help(L("点时间轴移动片段起点"))
+    }
     let still = e.p.asset(c.asset)?.isStill == true
     let maxLength =
       still
       ? maxFrames - c.start : c.maximumLength(assetFrames: e.p.asset(c.asset)?.frames ?? maxFrames)
+    HStack(spacing: 4) {
     NumberRow(
       label: L("持续时间"), value: Double(c.length) / 30, range: 1.0 / 30...Double(maxLength) / 30,
       unit: L("秒"), precision: 3
     ) { e.move(c, by: Int(($0 * 30).rounded()) - c.length, edge: 1) }
+    Button { e.pickClipEdge(c,end:true) } label: { Image(systemName:"scope") }
+      .buttonStyle(QuietButton()).help(L("点时间轴设片段终点"))
+    }
     if c.kind.isMedia && !still {
       mediaTiming([c])
       Text(L("素材入点  ") + tc(c.offset)).font(.caption.monospacedDigit()).foregroundStyle(UI.muted)
@@ -691,6 +699,9 @@ struct Inspector: View {
           Text(L("路径将应用为相对移动，片段保留各自的起点。")).font(.caption).foregroundStyle(UI.muted)
         }
       } else if !mixed {
+        if current != .none {
+          MotionTimingControls(editor: e, clips: clips).id(first.id)
+        }
         if current == .path {
           HStack(spacing: 6) {
             Button {
@@ -755,12 +766,12 @@ struct Inspector: View {
             Button(L("试播动画")) { e.previewMotion(clips) }.buttonStyle(QuietButton())
           }
         }
-        if current == .shake || current == .bounce || current.isZoom {
+        if (current == .shake && clips.allSatisfy({ $0.motionTiming == nil })) || current == .bounce || current.isZoom {
           let continuous = clips.allSatisfy { $0.motionContinuous == true }
           let mixedMode = !continuous && clips.contains { $0.motionContinuous == true }
           Toggle(mixedMode ? L("一直有效 · 值不同") : L("一直有效"), isOn: Binding(
             get: { continuous }, set: { value in e.editMotion(ids) { $0.motionContinuous = value } }))
-          if current != .shake || !continuous || clips.contains(where: { $0.shakeFrequency == nil }) {
+          if (continuous || clips.allSatisfy({ $0.motionTiming == nil })) && (current != .shake || !continuous || clips.contains(where: { $0.shakeFrequency == nil })) {
             let minimumFrames = current == .bounce ? 4 : 1
             motionNumber(continuous ? L("循环时长") : L("动画时长"),
                          values: clips.map { Double(max(minimumFrames, $0.motionFrames)) / Double(fps) },
@@ -864,6 +875,7 @@ struct Inspector: View {
               Divider()
               Text(L("拖动所选片段的左边或右边，可一起增减时长。"))
                 .font(.caption).foregroundStyle(UI.muted).fixedSize(horizontal: false, vertical: true)
+              SyncControls(e:e,clips:clips)
               Toggle(L("相邻片段保持相接"), isOn: $keepAdjacent)
                 .help(L("只移动同一轨道上原本相接的所选片段，保留每组首个片段的起点。"))
               NumberRow(

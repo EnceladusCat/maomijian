@@ -1,6 +1,35 @@
 import SwiftUI
 
 final class ExportOptions: ObservableObject {
+  @Published var findings: [ReviewFinding]?
+  private var sourceBytes: Int64?
+  var reviewItems: [ReviewFinding]? {
+    guard var items = findings else { return nil }
+    if let bytes = sourceBytes, bytes > 0, let estimate = sampledBytes ?? preliminaryBytes,
+       estimate > 10_000_000, estimate/3 > bytes {
+      items.append(ReviewFinding(frame:span?.lowerBound ?? 0,message:L("预计体积超过源视频三倍，请核对码率"),level:.note))
+    }
+    return items
+  }
+  var reviewFrame: Int?
+  private let review = Progress(totalUnitCount:1)
+  func startReview(waves:[UUID:AudioWaveform]) {
+    let snapshot = project, token = review
+    let range = span ?? 0..<project.duration
+    DispatchQueue.global(qos:.utility).async { [weak self] in
+      let issues = ExportReview.scan(snapshot,range:range,waves:waves) { token.isCancelled }
+      let videos = snapshot.clips.filter { $0.kind == .video && range.overlaps($0.start..<$0.end) }
+      let bytes: Int64? = videos.count == 1 ? snapshot.asset(videos[0].asset).flatMap { asset in
+        guard !asset.isStill, let attr = try? FileManager.default.attributesOfItem(atPath:asset.path) else { return nil }
+        return (attr[.size] as? NSNumber)?.int64Value
+      } : nil
+      DispatchQueue.main.async {
+        if !token.isCancelled { self?.sourceBytes = bytes; self?.findings = issues }
+      }
+    }
+  }
+  func stopReview() { review.cancel() }
+
   @Published var settings: ExportSettings {
     didSet {
       if oldValue != settings {
@@ -34,7 +63,7 @@ final class ExportOptions: ObservableObject {
     scheduleSample()
   }
 
-  deinit { job?.cancel() }
+  deinit { review.cancel(); job?.cancel() }
 
   private func scheduleSample() {
     let work = DispatchWorkItem { [weak self] in self?.sample() }
@@ -160,6 +189,7 @@ struct ExportSettingsView: View {
         .font(.caption).foregroundStyle(UI.muted).fixedSize(horizontal: false, vertical: true)
       Divider().padding(.top, 3)
       HStack {
+        ExportReviewButton(options:options,cancel:cancel)
         Spacer()
         Button(L("取消"), action: cancel).buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
         Button(L("选择保存位置…"), action: proceed).buttonStyle(PrimaryButton())

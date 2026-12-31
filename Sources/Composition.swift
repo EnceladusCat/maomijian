@@ -91,7 +91,7 @@ final class Slice: NSObject, AVVideoCompositionInstructionProtocol {
     presentsCaptionsSeparately = editing && compositedClips.isEmpty
     inlineCaptions = editing ? captions : []
     animatedCaptions = captions.contains {
-      $0.motion != .none || $0.entranceFrames > 0 || $0.stages?.active == true
+      $0.motion != .none || $0.entranceFrames > 0 || $0.stages?.active == true || $0.keys != nil
         || (painter.project.captionStyle?.highlightsSpeech == true && $0.alignedCaptionSpeech != nil)
     }
     self.sources = sources
@@ -99,7 +99,7 @@ final class Slice: NSObject, AVVideoCompositionInstructionProtocol {
     if let clip = clips.first(where: { $0.kind == .video }),
       clips.allSatisfy({ $0.kind == .caption || $0.id == clip.id }),
       let source = sources[clip.id], source.opaque, source.transform.isIdentity,
-      clip.unmodifiedFullFrame,
+      painter.project.camera == nil, clip.unmodifiedFullFrame,
       let start = playbackFrame(range.start), let end = playbackFrame(range.end),
       !ClipEnd.allCases.contains(where: { side in
         painter.transitionRange(of: clip, at: side)?.overlaps(start..<end) == true

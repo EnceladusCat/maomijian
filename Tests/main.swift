@@ -4791,3 +4791,136 @@ do {
   precondition(restored == filter)
 }
 print("Passed bokeh blur, edge focus, preview/export matching, zero strength and persistence.")
+
+do {
+  let canvas = CGSize(width: 960,height: 540)
+  var clip = Clip(kind: .rectangle, start: 100, length: 900)
+  clip.motionTiming = MotionTiming(first: 70,last: 670)
+  clip.motion = .linearMove
+  precondition(clip.pathProgress(at: 169) == 0 && clip.pathProgress(at: 770) == 1)
+  precondition(clip.pathProgress(at: 470) == 0.5)
+  precondition(clip.motionRange == 170..<771)
+  for motion in [Motion.linearMove,.pushIn,.pullOut,.bounce,.shake,.audioPulse] {
+    clip.motion = motion
+    for loop in [true,false] {
+      clip.motionContinuous = loop
+      let part = clip.segment(365..<850,timedSource: false)
+      let saved = try JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(part))
+      for f in 365..<850 {
+        let a = clip.basePlacement(at: f,canvas: canvas,audioLevel: 0.6)
+        let b = saved.basePlacement(at: f,canvas: canvas,audioLevel: 0.6)
+        precondition(a.center == b.center && a.scaleX == b.scaleX && a.scaleY == b.scaleY)
+      }
+    }
+  }
+}
+print("Passed custom motion ranges, long durations, trimming, looping and persistence.")
+
+do {
+  let editor = Editor()
+  _ = NSApplication.shared
+  var clip = Clip(kind:.rectangle,start:120,length:240)
+  clip.motion = .bounce
+  let id = clip.id
+  editor.change { $0.clips = [clip] }
+  editor.selectedIDs = [id]
+  editor.pickPoint("start",within:120...358) { e, f in e.setMotionPoint([id],true,f,absolute:true) }
+  let point = editor.timelinePoint!
+  precondition(point.frame(150,left:100,per:3)==150)
+  precondition(point.frame(10,left:100,per:3)==120 && point.frame(1000,left:100,per:3)==358)
+  point.apply(editor,150)
+  editor.setMotionPoint([id],false,260,absolute:true)
+  precondition(editor.p.clips[0].motionRange == 150..<261)
+  editor.pickClipEdge(editor.p.clips[0],end:true)
+  editor.timelinePoint!.apply(editor,330)
+  precondition(editor.p.clips[0].end == 330 && editor.p.clips[0].start == 120)
+  editor.pickClipEdge(editor.p.clips[0],end:false)
+  editor.timelinePoint!.apply(editor,80)
+  precondition(editor.p.clips[0].start == 80 && editor.p.clips[0].length == 210)
+  editor.pickMark(true)
+  editor.timelinePoint!.apply(editor,100)
+  editor.pickMark(false)
+  editor.timelinePoint!.apply(editor,200)
+  precondition(editor.timeSelection.range == 100..<200)
+  editor.timelinePoint = nil
+}
+print("Passed timeline point picking, zoom, edges, motion and selection.")
+
+do {
+  let m = Media(path:"/missing/studio-video.mp4",frames:900,video:true,audio:false)
+  let a = Clip(kind:.video,asset:m.id,start:10,length:150)
+  let b = Clip(kind:.video,asset:m.id,start:20,length:90)
+  var project = Project(assets:[m],clips:[a,b])
+  try project.syncEnd([a.id,b.id],at:310)
+  precondition(project.clips.map(\.end) == [310,310])
+  precondition(project.clips.map(\.sourceLength) == [150,90])
+  let saved = project
+  do { try project.syncEnd([a.id,b.id],at:1000); preconditionFailure() } catch { precondition(saved == project) }
+  let findings = ExportReview.scan(project,range:0..<310,waves:[:])
+  precondition(findings.contains { $0.level == .error && $0.frame == 10 })
+  let rect = Clip(kind:.rectangle,start:0,length:120)
+  project = Project(clips:[rect])
+  let scene = SceneStart(project:project,frame:10,selection:[])
+  project.clips[0].x = 0.75
+  project.clips[0].opacity = 0.5
+  project.clips[0].color = "#FF0000"
+  try scene.apply(to:&project,through:90)
+  let animated = project.clips[0]
+  precondition(animated.keyed(at:10).x == 0.5 && animated.keyed(at:90).x == 0.75)
+  precondition(animated.keyed(at:50).opacity == 0.75 && animated.keyed(at:50).x == 0.625)
+  let split = animated.segment(40..<81,timedSource:false)
+  for f in 40..<81 { precondition(split.keyed(at:f).x == animated.keyed(at:f).x) }
+  var track = KeyTracks()
+  track.set(.zoom,0,100)
+  track.set(.zoom,80,300)
+  track.set(.focusX,0,100)
+  project.camera = track
+  let size = CGSize(width:640,height:360)
+  let camera = project.cameraTransform(40,size:size,active:project.clips)
+  precondition(camera.a == 2 && camera.tx == -640 && camera.ty == -180)
+  let decoded = try JSONDecoder().decode(Project.self,from:JSONEncoder().encode(project.checked()))
+  precondition(decoded == project)
+  for curve in KeyCurve.allCases {
+    precondition(curve.map(0,0,1)==0 && curve.map(1,0,1)==1)
+  }
+}
+print("Passed scene transitions, keyframes, sync rollback, camera bounds and export review.")
+
+do {
+  let m = Media(path:"/missing/test.mov",frames:600,video:true,audio:false)
+  let a = Clip(kind:.video,asset:m.id,start:0,length:180)
+  let b = Clip(kind:.video,asset:m.id,start:10,length:120)
+  var p = Project(assets:[m],clips:[a,b])
+  p.markers = [TimelineMarker(frame:60), TimelineMarker(frame:140)]
+  try p.syncSections([a.id,b.id],at:180)
+  precondition(p.clips.map(\.end) == [60,140,180,60,140,180])
+  precondition(p.clips.map(\.sourceIn) == [0,60,120,0,40,80])
+  var art = Clip(kind:.rectangle,start:0,length:120)
+  art.shapeAppearance = ShapeAppearance(fill:.solid)
+  art.x = 0.25; art.y = 0.5; art.w = 0.1; art.h = 0.1; art.color = "#FF0000"
+  var keys = KeyTracks()
+  keys.set(.x,0,0); keys.set(.x,90,50)
+  art.keys = keys
+  var fixed = Clip(kind:.rectangle,start:0,length:120)
+  fixed.shapeAppearance = ShapeAppearance(fill:.solid)
+  fixed.x = 0.85; fixed.y = 0.5; fixed.w = 0.1; fixed.h = 0.1
+  fixed.color = "#00FF00"; fixed.screenLock = true
+  p = Project(clips:[art,fixed])
+  var lens = KeyTracks()
+  lens.follow = art.id; lens.set(.zoom,0,200)
+  p.camera = lens
+  for f in [0,45,90] {
+    func pixels(_ preview: Bool) -> Data {
+      let ctx = bitmap(640,360)!
+      FramePainter(p,CGSize(width:640,height:360),preview:preview).paint(ctx,frame:f,active:p.clips) { _ in nil }
+      return Data(bytes:ctx.data!,count:ctx.bytesPerRow*360)
+    }
+    let data = pixels(true)
+    precondition(data == pixels(false))
+    for x in [320,544] {
+      let i = 4*(640*180+x)
+      precondition(data[i..<(i+4)] != data[0..<4])
+    }
+  }
+}
+print("Passed marker sync, moving camera and pinned overlay pixel parity.")

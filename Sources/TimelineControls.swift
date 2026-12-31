@@ -20,6 +20,8 @@ struct TimelineControls: View {
     Menu {
       Button(L("设置入点（I）")) { e.markTime(start: true) }
       Button(L("设置出点（O）")) { e.markTime(start: false) }
+      Button(L("点时间轴设入点")) { e.pickMark(true) }
+      Button(L("点时间轴设出点")) { e.pickMark(false) }
       Button(L("选取片段所在时段"), action: e.selectClipTime).disabled(e.selectedIDs.isEmpty)
       Button(L("放大至选区")) { e.zoomRequest.send(.selection) }
         .disabled(e.timeSelection.range == nil && e.selectedIDs.isEmpty)

@@ -33,7 +33,13 @@ enum InferenceModels: String {
   func prepare(in resources: URL, progress: @escaping (Double) async -> Void) async throws -> URL {
     let files = weights
     let bundled = resources.appendingPathComponent(rawValue, isDirectory: true)
-    if files.allSatisfy({ Self.size(of: bundled.appendingPathComponent($0.name)) == $0.size }) {
+    // The offline build also accepts losslessly packed weights. The worker
+    // verifies the original bytes before passing them to ONNX Runtime.
+    if files.allSatisfy({ weight in
+      let original = bundled.appendingPathComponent(weight.name)
+      return Self.size(of: original) == weight.size ||
+        FileManager.default.isReadableFile(atPath: original.appendingPathExtension("zip").path)
+    }) {
       return bundled
     }
     let fm = FileManager.default

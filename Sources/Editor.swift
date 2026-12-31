@@ -140,6 +140,11 @@ final class Editor: ObservableObject {
   private var lastScrubTick: CFTimeInterval?
   private var scrubRefresh: DispatchWorkItem?
   private var scrubVelocity = 0.0
+  @Published var framing = false
+  @Published var studioMode: StudioMode? { didSet { framing = false } }
+  @Published var studioChannel: KeyChannel = .x
+  @Published var sceneStart: SceneStart?
+  @Published var timelinePoint: TimelinePoint?
   @Published var timeSelection = TimelineSelection()
   @Published var snapping = true
   @Published var loopSelection = false
@@ -147,6 +152,7 @@ final class Editor: ObservableObject {
   let revealFrame = PassthroughSubject<Int, Never>()
   @Published var selectedIDs: [UUID] = [] {
     didSet {
+      if oldValue != selectedIDs { timelinePoint = nil }
       if !selectedIDs.isEmpty { clearTimeSelection() }
       if let canvasSelection, selectedIDs != [canvasSelection] { self.canvasSelection = nil }
       if pathDrawingID != nil, selectedIDs != motionPathSelection { cancelPathDrawing() }
@@ -838,6 +844,7 @@ final class Editor: ObservableObject {
       self.error = error.localizedDescription
       return
     }
+    timelinePoint = nil
     undoStack.append(p)
     if undoStack.count > 80 { undoStack.removeFirst() }
     redoStack.removeAll()
@@ -860,7 +867,7 @@ final class Editor: ObservableObject {
         }
       }
     }
-    let refreshPreview = forcePreview || next.clips != p.clips || next.canvas != p.canvas
+    let refreshPreview = forcePreview || next.camera != p.camera || next.clips != p.clips || next.canvas != p.canvas
       || next.background != p.background || next.captionStyle != p.captionStyle
       || next.trackOrder != p.trackOrder || !next.hasSameTimelineMedia(as: p)
     if refreshPreview {
@@ -1117,7 +1124,7 @@ final class Editor: ObservableObject {
   }
 
   func previewMotion(_ clips: [Clip]) {
-    guard let start = clips.map(\.start).min(), let end = clips.map(\.end).max() else { return }
+    guard let start = clips.map({ $0.motionRange.lowerBound }).min(), let end = clips.map({ $0.motionRange.upperBound }).max() else { return }
     previewRange(start..<end)
   }
 
@@ -2449,6 +2456,8 @@ final class Editor: ObservableObject {
     }
   }
   private func reset(_ next: Project, _ file: URL?, saved: Project? = nil, frame: Int = 0) {
+    sceneStart = nil
+    studioMode = nil
     automaticCaptions.reset()
     captionVoiceover.reset()
     vocalSplitJob?.cancel()
@@ -2552,6 +2561,7 @@ final class Editor: ObservableObject {
     if initial.short != exportShort { initial.customMbps = nil }
     initial.short = exportShort
     let options = ExportOptions(settings: initial, project: p, span: span)
+    options.startReview(waves:waveforms.values)
     let sheet = NSPanel(
       contentRect: NSRect(x: 0, y: 0, width: 466, height: 286),
       styleMask: [.titled], backing: .buffered, defer: false)
@@ -2567,7 +2577,9 @@ final class Editor: ObservableObject {
         options: options, cancel: { end(.cancel) }, proceed: { end(.OK) }))
     window.beginSheet(sheet) { [weak self, weak window] response in
       options.cancelSample()
+      options.stopReview()
       sheet.contentView = nil
+      if let target = options.reviewFrame { self?.navigate(to:target); return }
       guard response == .OK, let self, let window else { return }
       let settings = options.settings
       self.chooseExportDestination(on: window, ext: "mp4", type: .mpeg4Movie) { [weak self] destination in

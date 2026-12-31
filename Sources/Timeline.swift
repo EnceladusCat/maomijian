@@ -289,6 +289,7 @@ struct Timeline: View {
               }
             }
         }.frame(height: 22).padding(.trailing, 12).background(UI.deep)
+        if e.studioMode != nil { StudioStrip(e:e,transport:e.transport,left:left,per:per,head:head) }
         GeometryReader { viewport in
           ScrollView(.vertical) {
             VStack(spacing: 1) {
@@ -340,6 +341,20 @@ struct Timeline: View {
           }.padding(.trailing, 12).frame(height: panHeight)
         }
       }.background(UI.panel)
+        .overlay(alignment: .top) {
+          if let point = e.timelinePoint {
+            VStack(spacing:0) {
+              HStack {
+                Text(point.title).foregroundStyle(UI.mint)
+                Text(L("点击时间轴取点")).foregroundStyle(UI.muted)
+                Spacer()
+                Button(L("取消") + "  Esc") { e.timelinePoint = nil }.buttonStyle(QuietButton())
+              }.padding(.horizontal,13).frame(height: toolbarHeight).background(UI.panel)
+              TimelinePointOverlay(editor:e,point:point,left:left,per:per)
+                .padding(.leading,head).padding(.trailing,12).padding(.bottom,panHeight)
+            }
+          }
+        }
         .background {
           let trackHeight = lanes.reduce(0.0) { $0 + ClipLane.rowHeight($1.track.kind) + 1 }
           let overflow = trackHeight > geo.size.height - toolbarHeight - 22 - panHeight

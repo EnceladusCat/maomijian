@@ -19,9 +19,11 @@ stdlib="$python/lib/python3.12"
 
 # Only these model weights move to first use. Keep the inference scripts,
 # ONNX runtime and third-party notices sealed inside the compact app.
-rm "$resources/RealPLKSR/model_x4.onnx" \
+for model in "$resources/RealPLKSR/model_x4.onnx" \
   "$resources/VocalSeparation/vocals.fp16.onnx" \
-  "$resources/VocalSeparation/accompaniment.fp16.onnx"
+  "$resources/VocalSeparation/accompaniment.fp16.onnx"; do
+  rm -f "$model" "$model.zip"
+done
 
 # The app's Python workers run without a Python GUI or development tools.
 rm -rf "$python/include" "$python/lib/pkgconfig" \

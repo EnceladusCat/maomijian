@@ -35,19 +35,20 @@ extension Clip {
     let position = CGPoint(x: x * canvas.width, y: y * canvas.height)
     let offset = motionOffset(at: frame, size: canvas)
     let center = CGPoint(x: position.x + offset.x, y: position.y + offset.y)
-    if motion == .bounce, length > 2, bounceAmount > 0 {
+    if motion == .bounce, (length > 2 || motionTiming != nil), bounceAmount > 0 {
       let cycle = max(4, motionFrames)
-      let age = max(0, frame - start)
+      let age = max(0, frame - start - (motionTiming?.first ?? 0))
       let progress = motionContinuous == true ? Double(age % cycle) / Double(cycle)
-        : min(1, Double(age) / Double(min(cycle, length - 1)))
+        : motionTiming?.progress(frame-start) ?? min(1, Double(age) / Double(min(cycle, max(1,length - 1))))
       let stretch = Bounce.stretch(at: progress) * bounceAmount
+        * (motionContinuous == true ? (motionTiming?.envelope(frame-start) ?? 1) : 1)
       guard stretch != 0 else { return ClipPlacement(center: center) }
       // Draw the squash and stretch around the lower edge instead of the center.
       let bottom = geometry?.visible.maxY ?? -artworkBounds(self, size: canvas, style: captionStyle).minY
       let width = stretchesBounceWidth ? 1 - 0.26 * stretch : 1
       return ClipPlacement(center: center, scaleX: width, scaleY: 1 + stretch, anchorY: bottom)
     }
-    guard motion == .audioPulse || (motion.isZoom && length > 1) else {
+    guard motion == .audioPulse || (motion.isZoom && (length > 1 || motionTiming != nil)) else {
       return ClipPlacement(center: center)
     }
     let target = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
@@ -55,13 +56,15 @@ extension Clip {
     let pivot = minimum == nil ? position : target
     let scale: CGFloat
     if motion == .audioPulse {
-      scale = 1 + (audioMotion?.strength ?? AudioMotion().strength) * audioLevel
+      scale = 1 + (audioMotion?.strength ?? AudioMotion().strength) * audioLevel * (motionTiming?.envelope(frame-start) ?? 1)
     } else {
       let strength = motionZoom ?? 1.22
-      let age = Double(max(0, frame - start))
+      let age = Double(max(0, frame - start - (motionTiming?.first ?? 0)))
       let progress: Double
       if motionContinuous == true {
-        progress = (1 - cos(age * 2 * .pi / Double(motionFrames))) / 2
+        progress = (1 - cos(age * 2 * .pi / Double(motionFrames))) / 2 * (motionTiming?.envelope(frame-start) ?? 1)
+      } else if let motionTiming {
+        progress = motionTiming.progress(frame-start)
       } else {
         let t = min(1, age / Double(min(motionFrames, length - 1)))
         progress = t * t * (3 - 2 * t)

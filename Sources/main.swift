@@ -56,6 +56,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDragg
       else { return event }
       switch event.keyCode {
       case 53:
+        if self.e.framing { self.e.framing = false; return nil }
+        if self.e.timelinePoint != nil { self.e.timelinePoint = nil; return nil }
         if self.e.timelineMarquee.cancel() || self.e.libraryMarquee.cancel() { return nil }
         if self.e.backgroundColorPick != nil {
           self.e.cancelBackgroundColorPick()
